@@ -1,0 +1,121 @@
+--- a/cache_hub/retroinfer_cache.py
++++ b/cache_hub/retroinfer_cache.py
+@@ -11,6 +11,7 @@
+ 
+ from .aligned_kv_pages import AlignedKVPages
+ from .hyperpage_kv import HyperPageKV
++from .compact_kv_pages import CompactKVPages
+ from .cache import KV_Cache
+ from .kmeans import segment_k_means
+ from .kv_iouring import LinuxAIO, IOCB_CMD_PREAD, IOCB_CMD_PWRITE
+@@ -79,7 +80,8 @@
+ 
+         self._disk_layout = os.environ.get("RETROINFER_KV_DISK_LAYOUT", "split")
+         self._hyperpage = self._disk_layout == "hyperpage"
+-        if self._disk_layout not in {"split", "paired_4k", "split_4k_16", "split_16", "hyperpage"}:
++        self._paired_compact = self._disk_layout == "paired_compact"
++        if self._disk_layout not in {"split", "paired_4k", "split_4k_16", "split_16", "hyperpage", "paired_compact"}:
+             raise ValueError("Unsupported RETROINFER_KV_DISK_LAYOUT")
+         self.page_size = 16 if self._disk_layout in {"split_4k_16", "split_16"} else 8
+         # Retain the original clustering target and match buffer capacity in vectors.
+@@ -367,7 +369,12 @@
+                         self.head_dim, self.stage_stride, mode,
+                         os.environ.get("RI_HP_PLAN"), os.environ.get("RI_HP_TRACE"),
+                     )
+-                    self._disk_backend = "linux_aio_direct"
++                    nbytes = self._aligned_pages.file_bytes
++                elif self._paired_compact:
++                    self._aligned_pages = CompactKVPages(
++                        self.layer_num, self.batch_groups, self.disk_stride,
++                        self.page_size, self.head_dim, self.stage_stride,
++                    )
+                     nbytes = self._aligned_pages.file_bytes
+                 elif self._disk_layout in {"paired_4k", "split_4k_16"}:
+                     self._aligned_pages = AlignedKVPages(
+@@ -380,7 +387,7 @@
+                 for ldx in range(self.layer_num):
+                     files = []
+                     self._disk_fds.append(files)
+-                    kinds = ("kv",) if self._disk_layout in {"paired_4k", "hyperpage"} else ("k", "v")
++                    kinds = ("kv",) if self._disk_layout in {"paired_4k", "hyperpage", "paired_compact"} else ("k", "v")
+                     for kind in kinds:
+                         path = os.path.join(self.disk_dir, f"{kind}_{ldx}.bin")
+                         files.append(self._create_disk_file(path, nbytes))
+@@ -544,7 +551,7 @@
+             ("disk_key_bytes", "disk_value_bytes", "disk_pair_bytes", "disk_key_allocated", "disk_value_allocated", "disk_pair_allocated"), 0
+         )
+         for pair in self._disk_fds:
+-            kinds = ("pair",) if self._disk_layout in {"paired_4k", "hyperpage"} else ("key", "value")
++            kinds = ("pair",) if self._disk_layout in {"paired_4k", "hyperpage", "paired_compact"} else ("key", "value")
+             for kind, fd in zip(kinds, pair):
+                 stat = os.fstat(fd)
+                 disk_usage[f"disk_{kind}_bytes"] += stat.st_size
+@@ -596,7 +603,7 @@
+         if self._aligned_pages is not None:
+             print(f"PROFILE disk_packed_records {int(self._aligned_pages.next_slot.sum())}")
+             print(f"PROFILE host_page_map_bytes {sum(m.nbytes for m in self._aligned_pages.slots if m is not None)}")
+-        if self._hyperpage and self._aligned_pages is not None:
++        if (self._hyperpage or self._paired_compact) and self._aligned_pages is not None:
+             print(f"PROFILE hyperpage_mode {self._aligned_pages.mode}")
+             print(f"PROFILE hyperpage_plan_groups {self._aligned_pages.layout_hits}")
+             print(f"PROFILE hyperpage_physical_pages {self._aligned_pages.read_count}")
+@@ -622,8 +629,6 @@
+         if self.dtype not in (torch.bfloat16, torch.float16):
+             raise TypeError(f"disk KV expects fp16 or bf16, got {self.dtype}")
+         flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+-        if self._hyperpage:
+-            flags |= os.O_DIRECT
+         fd = os.open(path, flags, 0o644)
+         try:
+             os.ftruncate(fd, nbytes)
+@@ -633,15 +638,6 @@
+         return fd
+ 
+ 
+-    def _advise_dontneed(self, fd, offset, nbytes):
+-        if self._hyperpage:
+-            return
+-        try:
+-            os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
+-        except OSError:
+-            pass
+-
+-
+     def _write_disk_operations(self, ops, profile_key):
+         start = self._sync_now()
+         with self.measure_wall("aio_write"):
+@@ -649,9 +645,6 @@
+         self._prof_add(profile_key, start)
+         self._io_write_bytes += sum(item[4] for item in ops)
+         self._disk_write_ops += len(ops)
+-        with self.measure_wall("write_cache_advice"):
+-            for _, fd, offset, _, nbytes in ops:
+-                self._advise_dontneed(fd, offset, nbytes)
+ 
+     def _write_aligned(self, layer, first_group, cluster_sizes, filled, profile_key):
+         with self.measure_wall("pack_pages"):
+@@ -728,7 +721,7 @@
+                 return
+             if np.any(destinations + sizes > self.stage_stride):
+                 raise RuntimeError("Disk KV staging buffer overflow")
+-            if self._hyperpage:
++            if self._hyperpage or self._paired_compact:
+                 ops, locations = self._aligned_pages.read_operations(
+                     self._disk_fds[layer_idx], layer_idx, groups, source, sizes
+                 )
+@@ -753,14 +746,11 @@
+         self._disk_read_pages += sizes.size
+         self._disk_read_ops += len(ops)
+         with self.measure_wall("unpack_pages"):
+-            if self._hyperpage:
++            if self._hyperpage or self._paired_compact:
+                 self._aligned_pages.unpack(groups, destinations, sizes, *self._stage_numpy, locations)
+             elif self._aligned_pages is not None:
+                 self._aligned_pages.unpack(groups, destinations, sizes, *self._stage_numpy)
+             ids[groups, cols] = destinations
+-        with self.measure_wall("read_cache_advice"):
+-            for _, fd, offset, _, nbytes in ops:
+-                self._advise_dontneed(fd, offset, nbytes)
+ 
+ 
+     def close_disk_kv(self):

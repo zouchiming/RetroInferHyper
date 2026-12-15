@@ -1,0 +1,146 @@
+--- a/cache_hub/retroinfer_cache.py
++++ b/cache_hub/retroinfer_cache.py
+@@ -10,6 +10,7 @@
+ from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
+ 
+ from .aligned_kv_pages import AlignedKVPages
++from .hyperpage_kv import HyperPageKV
+ from .cache import KV_Cache
+ from .kmeans import segment_k_means
+ from .kv_iouring import LinuxAIO, IOCB_CMD_PREAD, IOCB_CMD_PWRITE
+@@ -77,8 +78,9 @@
+         self.batch_groups = self.batch_size * self.kv_head
+ 
+         self._disk_layout = os.environ.get("RETROINFER_KV_DISK_LAYOUT", "split")
+-        if self._disk_layout not in {"split", "paired_4k", "split_4k_16", "split_16"}:
+-            raise ValueError("RETROINFER_KV_DISK_LAYOUT must be split, paired_4k, split_4k_16 or split_16")
++        self._hyperpage = self._disk_layout == "hyperpage"
++        if self._disk_layout not in {"split", "paired_4k", "split_4k_16", "split_16", "hyperpage"}:
++            raise ValueError("Unsupported RETROINFER_KV_DISK_LAYOUT")
+         self.page_size = 16 if self._disk_layout in {"split_4k_16", "split_16"} else 8
+         # Retain the original clustering target and match buffer capacity in vectors.
+         avg_cluster_size = pages_per_cluster * 8
+@@ -331,7 +333,8 @@
+         # Decode reads this step's missing pages into a pinned staging buffer,
+         # then the existing GPU gather reads that buffer.
+         self.disk_stride = self.list_stride
+-        self.disk_kv = self.disk_stride > 0
++        ram_control = self._hyperpage and os.environ.get("RI_HP_STORAGE") == "ram"
++        self.disk_kv = self.disk_stride > 0 and not ram_control
+         self._disk_fds = []
+         self._disk_pending = None
+         self._group_filled = np.zeros((self.layer_num, self.batch_groups), dtype=np.int64)
+@@ -352,7 +355,21 @@
+                 self._organize_keys = torch.zeros(disk_shape, dtype=self.dtype)
+                 self._organize_values = torch.zeros(disk_shape, dtype=self.dtype)
+                 nbytes = self._organize_keys.numel() * self._organize_keys.element_size()
+-                if self._disk_layout in {"paired_4k", "split_4k_16"}:
++                if self._hyperpage:
++                    mode = os.environ.get("RI_HP_MODE", "sequential")
++                    if mode not in {"padded", "sequential", "learned"}:
++                        raise ValueError("Unsupported RI_HP_MODE")
++                    if self.use_cuda_graph:
++                        raise ValueError("HyperPage KV requires host I/O outside a CUDA graph")
++                    self._aligned_pages = HyperPageKV(
++                        self.layer_num, self.batch_groups, self.disk_stride,
++                        self.n_centroids + self.n_centroids_new, self.page_size,
++                        self.head_dim, self.stage_stride, mode,
++                        os.environ.get("RI_HP_PLAN"), os.environ.get("RI_HP_TRACE"),
++                    )
++                    self._disk_backend = "linux_aio_direct"
++                    nbytes = self._aligned_pages.file_bytes
++                elif self._disk_layout in {"paired_4k", "split_4k_16"}:
+                     self._aligned_pages = AlignedKVPages(
+                         self.layer_num, self.batch_groups, self.disk_stride,
+                         self.n_centroids + self.n_centroids_new, self.page_size,
+@@ -363,7 +380,7 @@
+                 for ldx in range(self.layer_num):
+                     files = []
+                     self._disk_fds.append(files)
+-                    kinds = ("kv",) if self._disk_layout == "paired_4k" else ("k", "v")
++                    kinds = ("kv",) if self._disk_layout in {"paired_4k", "hyperpage"} else ("k", "v")
+                     for kind in kinds:
+                         path = os.path.join(self.disk_dir, f"{kind}_{ldx}.bin")
+                         files.append(self._create_disk_file(path, nbytes))
+@@ -527,7 +544,7 @@
+             ("disk_key_bytes", "disk_value_bytes", "disk_pair_bytes", "disk_key_allocated", "disk_value_allocated", "disk_pair_allocated"), 0
+         )
+         for pair in self._disk_fds:
+-            kinds = ("pair",) if self._disk_layout == "paired_4k" else ("key", "value")
++            kinds = ("pair",) if self._disk_layout in {"paired_4k", "hyperpage"} else ("key", "value")
+             for kind, fd in zip(kinds, pair):
+                 stat = os.fstat(fd)
+                 disk_usage[f"disk_{kind}_bytes"] += stat.st_size
+@@ -579,6 +596,11 @@
+         if self._aligned_pages is not None:
+             print(f"PROFILE disk_packed_records {int(self._aligned_pages.next_slot.sum())}")
+             print(f"PROFILE host_page_map_bytes {sum(m.nbytes for m in self._aligned_pages.slots if m is not None)}")
++        if self._hyperpage and self._aligned_pages is not None:
++            print(f"PROFILE hyperpage_mode {self._aligned_pages.mode}")
++            print(f"PROFILE hyperpage_plan_groups {self._aligned_pages.layout_hits}")
++            print(f"PROFILE hyperpage_physical_pages {self._aligned_pages.read_count}")
++            print(f"PROFILE hyperpage_logical_chunks {self._aligned_pages.logical_count}")
+         if self._aio is not None:
+             print(f"PROFILE aio_operations {self._aio.operations}")
+             print(f"PROFILE aio_submissions {self._aio.submissions}")
+@@ -599,7 +621,10 @@
+     def _create_disk_file(self, path, nbytes):
+         if self.dtype not in (torch.bfloat16, torch.float16):
+             raise TypeError(f"disk KV expects fp16 or bf16, got {self.dtype}")
+-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
++        flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
++        if self._hyperpage:
++            flags |= os.O_DIRECT
++        fd = os.open(path, flags, 0o644)
+         try:
+             os.ftruncate(fd, nbytes)
+         except BaseException:
+@@ -609,6 +634,8 @@
+ 
+ 
+     def _advise_dontneed(self, fd, offset, nbytes):
++        if self._hyperpage:
++            return
+         try:
+             os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
+         except OSError:
+@@ -632,8 +659,13 @@
+                 layer, first_group, cluster_sizes, filled, *self._organized_numpy, self._disk_fds[layer]
+             )
+         # The NumPy buffers must stay alive until Linux AIO finishes.
+-        self._write_disk_operations(ops, profile_key)
+-        self._aligned_pages.commit(layer, updates)
++        try:
++            self._write_disk_operations(ops, profile_key)
++            self._aligned_pages.commit(layer, updates)
++        finally:
++            if self._hyperpage:
++                for buffer in buffers:
++                    buffer.close()
+ 
+     def _flush_disk_construction(self, layer_idx):
+         """Write the layer that just finished page organization."""
+@@ -696,7 +728,11 @@
+                 return
+             if np.any(destinations + sizes > self.stage_stride):
+                 raise RuntimeError("Disk KV staging buffer overflow")
+-            if self._aligned_pages is not None:
++            if self._hyperpage:
++                ops, locations = self._aligned_pages.read_operations(
++                    self._disk_fds[layer_idx], layer_idx, groups, source, sizes
++                )
++            elif self._aligned_pages is not None:
+                 ops = self._aligned_pages.read_operations(self._disk_fds[layer_idx], layer_idx, groups, source)
+             else:
+                 vector_bytes = self.head_dim * self.stage_keys.element_size()
+@@ -717,7 +753,9 @@
+         self._disk_read_pages += sizes.size
+         self._disk_read_ops += len(ops)
+         with self.measure_wall("unpack_pages"):
+-            if self._aligned_pages is not None:
++            if self._hyperpage:
++                self._aligned_pages.unpack(groups, destinations, sizes, *self._stage_numpy, locations)
++            elif self._aligned_pages is not None:
+                 self._aligned_pages.unpack(groups, destinations, sizes, *self._stage_numpy)
+             ids[groups, cols] = destinations
+         with self.measure_wall("read_cache_advice"):
