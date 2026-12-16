@@ -35,3 +35,35 @@ python visualize_ssd_no_advice.py --data "$RI_SSD_RESULTS" --out "$RI_SSD_RESULT
 ```
 
 将此脚本和 JSONL 拷到装有中文字体、NumPy 和 Matplotlib 的机器，去掉 `--tables-only` 即可生成图。若从上一次实验的代码重新准备副本，复制该 `repo/` 再运行 `python install_no_advice_matrix.py repo`。`retroinfer_no_advice.patch` 记录接入差异，`compact_kv_pages.py` 是新增模块。`RI_HP_PLAN_DIR` 可指向局部 `plans/` 或其他保存 `plan_30000.json` 和 `plan_60000.json` 的目录。
+
+## C++ buffered I/O
+
+Rebuild the WaveBuffer extension to use the C++ buffered AIO path for split, paired compact, and HyperPage. WaveBuffer emits the final paired or HyperPage representation as it organizes each cluster. The layer workers reuse one write buffer. Full HyperPage chunks occupy their own 4 KiB physical pages and are written in the original construction pass. Only partial chunks participate in the shared page plan. Trace capture keeps the Python path to preserve the training trace format.
+
+Run the following commands from the repository root. The first checks bitwise correctness for paired compact, all three HyperPage modes, shared-page reads, and appends. The second requires the C++ path and checks the KV file flags for O_DIRECT.
+
+    PYTHONPATH="$PWD" python experiments/buffered_ssd/test_native_buffered_kv.py
+    RI_SSD_REQUIRE_CPP=1 bash experiments/buffered_ssd/run_ssd_no_advice.sh
+
+The layout_prepare wall stage covers metadata preparation. wave_disk_construct_span_s measures the elapsed span of construction workers and overlaps with other host stages. The io_submit and io_getevents counters describe subintervals of the AIO stages.
+
+## Decode lookup comparison
+
+Pass --compare-lookups to run both C++ lookup paths in the same model process.
+The comparison interleaves the variants per layout and context, records three
+repetitions by default, and checks all KV file descriptors for O_DIRECT. Each
+test starts with new KV files.
+
+The baseline retains per-batch hash-table deduplication, sorts the complete AIO
+records, and dispatches page-table lookup to the WaveBuffer pool. Timing is
+split between address translation and deduplication so their costs can be
+measured individually. The optimized path uses a temporary page-to-request
+index and sorts the page offsets before assembling AIO requests. Both variants
+deduplicate the same physical pages and submit in file offset order.
+Both paths use the same WaveBuffer worker scheduling and LRU cache update path.
+
+The read-map timer includes scanning and validating the logical misses. The
+baseline deduplication timer includes building its requests. The optimized
+variant measures request assembly separately. The worker span runs from first
+worker start to last worker finish and overlaps the enqueue and wait timers.
+Pass --lookup-only to repeat a single variant with the same counters.

@@ -3,7 +3,7 @@ set -euo pipefail
 
 job=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(cd -- "$job/../.." && pwd)
-export PYTHONPATH="$repo"
+export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 export RETROINFER_DISK_DIR=${RETROINFER_DISK_DIR:-"$job/kv"}
 export RETROINFER_PROFILE_WALL=1 RETROINFER_PROFILE_LAYERS=1
 unset RI_HP_TRACE RI_HP_STORAGE

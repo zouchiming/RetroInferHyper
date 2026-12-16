@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import shutil
@@ -6,11 +7,13 @@ from contextlib import contextmanager
 
 import numpy as np
 import torch
+import retroinfer_kernels
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
 
 from .aligned_kv_pages import AlignedKVPages
-from .hyperpage_kv import HyperPageKV
+from .hyperpage_kv import HyperPageKV, fingerprint
+from .hyperpage_pq import fit_key_pq, encode_keys
 from .compact_kv_pages import CompactKVPages
 from .cache import KV_Cache
 from .kmeans import segment_k_means
@@ -58,6 +61,7 @@ class retroinfer_cache(KV_Cache):
         self.DTYPE_MIN = torch.finfo(self.dtype).min
 
         self.valid_start_list = valid_start
+        self._restore_kv_dir = os.environ.get("RI_KV_RESTORE_DIR")
         self._prof = {}
         self._gpu_events = {}
         self._wall_enabled = os.environ.get("RETROINFER_PROFILE_WALL") == "1"
@@ -130,6 +134,9 @@ class retroinfer_cache(KV_Cache):
                 self.list_stride = self.input_length - self.static_pattern_total
                 self.n_centroids_new = 0
                 self.nprobe_new = 0
+
+        if self._restore_kv_dir and (not self.build_index_when_prefilling or self.will_update_index):
+            raise ValueError("Read-only restore requires an existing disk index and a decode without index appends")
 
         # steady zone keys & values
         self.steady_zone_keys = [
@@ -311,7 +318,7 @@ class retroinfer_cache(KV_Cache):
             ]
 
         # layer-share cpu pin memory, transfer gpu keys & values to cpu for segmented clustering
-        if self.build_index_when_prefilling:
+        if self.build_index_when_prefilling and not self._restore_kv_dir:
             self.offload_keys = torch.empty(
                 (self.prefill_bsz*self.kv_head, self.input_length-self.static_pattern_total, self.head_dim), 
                 dtype=self.dtype, pin_memory=True
@@ -337,10 +344,26 @@ class retroinfer_cache(KV_Cache):
         self.disk_stride = self.list_stride
         ram_control = self._hyperpage and os.environ.get("RI_HP_STORAGE") == "ram"
         self.disk_kv = self.disk_stride > 0 and not ram_control
+        if self._restore_kv_dir and not self.disk_kv:
+            raise ValueError("Read-only restore requires disk-backed KV")
         self._disk_fds = []
         self._disk_pending = None
         self._group_filled = np.zeros((self.layer_num, self.batch_groups), dtype=np.int64)
         self._aligned_pages = None
+        self._native_disk = None
+        self._pq_keep = int(os.environ.get("RI_HP_PQ_KEEP", "100"))
+        self._pq_protect = int(os.environ.get("RI_HP_PQ_PROTECT", "4"))
+        self._pq_cache = os.environ.get("RI_HP_PQ_CACHE", "page")
+        self._pq_page_only = os.environ.get("RI_HP_PAGE_CACHE_ONLY") == "1"
+        if self._pq_page_only and self._pq_keep < 100:
+            raise ValueError("Page-cache control expects PQ pruning disabled")
+        if self._pq_cache not in ("page", "cluster"):
+            raise ValueError("RI_HP_PQ_CACHE must be page or cluster")
+        if not 1 <= self._pq_keep <= 100 or self._pq_protect < 0:
+            raise ValueError("HyperPage PQ keep must be 1..100 and protect must be nonnegative")
+        self._pq_books = [None] * self.layer_num if self._pq_keep < 100 else None
+        self._native_plan = None
+        self._hyperpage_mode = None
         self.disk_dir = None
         self._aio = None
         if self.disk_kv:
@@ -351,13 +374,49 @@ class retroinfer_cache(KV_Cache):
             )
             os.makedirs(self.disk_dir, exist_ok=True)
             try:
-                self._aio = LinuxAIO()
+                native_type = getattr(retroinfer_kernels, "BufferedDiskKV", None)
+                if (native_type is not None and not os.environ.get("RI_HP_TRACE")
+                        and self._disk_layout in {"split", "paired_compact", "hyperpage"}
+                        and (self._disk_layout == "split" or (self.page_size, self.head_dim) == (8, 128))):
+                    self._native_disk = native_type(
+                        self._disk_layout, self.layer_num, self.batch_groups, self.disk_stride,
+                        self.n_centroids + self.n_centroids_new, self.head_dim, self.stage_stride
+                    )
+                if self._native_disk is not None and hasattr(self._native_disk, "configure_lookup"):
+                    self._native_disk.configure_lookup(
+                        os.environ.get("RI_SSD_LOOKUP_MODE") == "baseline",
+                        os.environ.get("RI_SSD_LOOKUP_PROFILE") == "1",
+                    )
+                if self._restore_kv_dir:
+                    if self._native_disk is None:
+                        raise ValueError("Read-only restore requires the native buffered backend")
+                    self._native_disk.make_read_only()
+                self._aio = self._native_disk if self._native_disk is not None else LinuxAIO()
                 self._disk_backend = "linux_aio"
                 disk_shape = (self.batch_size, self.kv_head, self.disk_stride, self.head_dim)
+                if self._restore_kv_dir or (self._native_disk is not None and self._disk_layout != "split"):
+                    # Fused layouts write into the native buffer. Restored files need no write buffer.
+                    disk_shape = (self.batch_size, self.kv_head, 0, self.head_dim)
                 self._organize_keys = torch.zeros(disk_shape, dtype=self.dtype)
                 self._organize_values = torch.zeros(disk_shape, dtype=self.dtype)
                 nbytes = self._organize_keys.numel() * self._organize_keys.element_size()
-                if self._hyperpage:
+                if self._native_disk is not None:
+                    nbytes = self._native_disk.file_bytes()
+                    if self._paired_compact:
+                        self._hyperpage_mode = "paired_compact"
+                    if self._hyperpage:
+                        self._hyperpage_mode = os.environ.get("RI_HP_MODE", "sequential")
+                        if self._hyperpage_mode not in {"padded", "sequential", "learned"}:
+                            raise ValueError("Unsupported RI_HP_MODE")
+                        if self.use_cuda_graph:
+                            raise ValueError("HyperPage KV requires host I/O outside a CUDA graph")
+                        if self._hyperpage_mode == "learned" and not self._restore_kv_dir:
+                            path = os.environ.get("RI_HP_PLAN")
+                            if not path:
+                                raise ValueError("RI_HP_PLAN is required for a learned layout")
+                            with open(path, encoding="utf-8") as handle:
+                                self._native_plan = json.load(handle)["layout"]
+                elif self._hyperpage:
                     mode = os.environ.get("RI_HP_MODE", "sequential")
                     if mode not in {"padded", "sequential", "learned"}:
                         raise ValueError("Unsupported RI_HP_MODE")
@@ -402,23 +461,24 @@ class retroinfer_cache(KV_Cache):
                 (self.batch_size, self.kv_head, self.stage_stride, self.head_dim),
                 dtype=self.dtype, pin_memory=True
             ).contiguous()
-            self._organized_numpy = tuple(
-                t.view(torch.uint16).view(self.batch_groups, self.disk_stride, self.head_dim).numpy()
-                for t in (self._organize_keys, self._organize_values)
-            )
-            self._stage_numpy = tuple(
-                t.view(torch.uint16).view(self.batch_groups, self.stage_stride, self.head_dim).numpy()
-                for t in (self.stage_keys, self.stage_values)
-            )
             self._stage_addresses = (self.stage_keys.data_ptr(), self.stage_values.data_ptr())
-            self._miss_columns = np.arange(self.buffer_size)
-            self._miss_arrays = [
-                tuple(tensors[layer].numpy() for tensors in (
-                    self.miss_num_units, self.miss_unit_idices,
-                    self.miss_unit_sizes, self.miss_unit_sizes_cumsum,
-                ))
-                for layer in range(self.layer_num)
-            ]
+            if self._native_disk is None:
+                self._organized_numpy = tuple(
+                    t.view(torch.uint16).view(self.batch_groups, self.disk_stride, self.head_dim).numpy()
+                    for t in (self._organize_keys, self._organize_values)
+                )
+                self._stage_numpy = tuple(
+                    t.view(torch.uint16).view(self.batch_groups, self.stage_stride, self.head_dim).numpy()
+                    for t in (self.stage_keys, self.stage_values)
+                )
+                self._miss_columns = np.arange(self.buffer_size)
+                self._miss_arrays = [
+                    tuple(tensors[layer].numpy() for tensors in (
+                        self.miss_num_units, self.miss_unit_idices,
+                        self.miss_unit_sizes, self.miss_unit_sizes_cumsum,
+                    ))
+                    for layer in range(self.layer_num)
+                ]
             # gather indexes this staging buffer, not the on-disk sequence
             self.list_keys = [self.stage_keys for _ in range(self.layer_num)]
             self.list_values = [self.stage_values for _ in range(self.layer_num)]
@@ -441,8 +501,20 @@ class retroinfer_cache(KV_Cache):
                                 dtype=self.dtype, pin_memory=True).contiguous()
                 )
 
+        if (self._pq_books is not None or self._pq_page_only) and (self._native_disk is None or not self._hyperpage):
+            raise ValueError("PQ page selection requires the native buffered HyperPage backend")
         # set keys & values pointers in the wave buffer (construction fills the organize buffer)
         for ldx in range(self.layer_num):
+            if self._native_disk is not None:
+                self.wave_buffer[ldx].attach_buffered_disk(self._native_disk, ldx)
+                if self._pq_books is not None:
+                    self.wave_buffer[ldx].enable_pq(self.disk_stride, self.group_size,
+                                                    self._pq_keep, self._pq_protect,
+                                                    self._pq_cache == "page")
+                elif self._pq_page_only:
+                    self.wave_buffer[ldx].enable_page_cache(self.disk_stride)
+            if self._restore_kv_dir:
+                continue
             kv_keys = self._organize_keys if self.disk_kv else self.list_keys[ldx]
             kv_values = self._organize_values if self.disk_kv else self.list_values[ldx]
             if self.build_index_when_prefilling:
@@ -600,6 +672,33 @@ class retroinfer_cache(KV_Cache):
             print(f"PROFILE {key} {value}")
         print("PROFILE disk_bytes", sum(disk_usage[f"disk_{kind}_bytes"] for kind in ("key", "value", "pair")))
         print("PROFILE disk_allocated", sum(disk_usage[f"disk_{kind}_allocated"] for kind in ("key", "value", "pair")))
+        if self._native_disk is not None:
+            native = self._native_disk
+            print("PROFILE disk_implementation cpp")
+            print(f"PROFILE pq_keep_percent {self._pq_keep}")
+            if self._pq_books is not None or self._pq_page_only:
+                stats = [wave.pq_stats() for wave in self.wave_buffer]
+                names = ("scored_clusters", "scored_pages", "kept_scored_pages", "score_worker_s",
+                         "resident_bytes", "cache_hits", "logical_misses", "page_cache_metadata_bytes")
+                cache_mode = "page_only" if self._pq_page_only else self._pq_cache
+                print(f"PROFILE pq_cache_mode {cache_mode}")
+                for name, value in zip(names, map(sum, zip(*stats))):
+                    print(f"PROFILE pq_{name} {value}")
+                print(f"PROFILE pq_protected_clusters {self._pq_protect}")
+            if os.environ.get("RI_SSD_LOOKUP_PROFILE") == "1" and hasattr(native, "lookup_stats"):
+                for name, value in native.lookup_stats().items():
+                    print(f"PROFILE lookup_{name} {value}")
+            print(f"PROFILE disk_packed_records {native.packed_chunks}")
+            print(f"PROFILE host_page_map_bytes {native.metadata_bytes()}")
+            print(f"PROFILE host_native_write_buffer_bytes {native.write_buffer_bytes()}")
+            print(f"PROFILE wave_disk_construct_span_s {native.construct_s:.9f}")
+            print(f"PROFILE disk_full_pages_written {native.full_pages_written}")
+            print(f"PROFILE disk_tail_pages_written {native.tail_pages_written}")
+            if self._hyperpage_mode is not None:
+                print(f"PROFILE hyperpage_mode {self._hyperpage_mode}")
+                print(f"PROFILE hyperpage_plan_groups {native.plan_groups}")
+                print(f"PROFILE hyperpage_physical_pages {native.read_ops}")
+                print(f"PROFILE hyperpage_logical_chunks {native.logical_reads}")
         if self._aligned_pages is not None:
             print(f"PROFILE disk_packed_records {int(self._aligned_pages.next_slot.sum())}")
             print(f"PROFILE host_page_map_bytes {sum(m.nbytes for m in self._aligned_pages.slots if m is not None)}")
@@ -626,6 +725,13 @@ class retroinfer_cache(KV_Cache):
 
 
     def _create_disk_file(self, path, nbytes):
+        if self._restore_kv_dir:
+            saved = os.path.join(self._restore_kv_dir, os.path.basename(path))
+            fd = os.open(saved, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            if os.fstat(fd).st_size == nbytes:
+                return fd
+            os.close(fd)
+            raise ValueError(f"Checkpoint KV file has the wrong size: {saved}")
         if self.dtype not in (torch.bfloat16, torch.float16):
             raise TypeError(f"disk KV expects fp16 or bf16, got {self.dtype}")
         flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
@@ -660,6 +766,27 @@ class retroinfer_cache(KV_Cache):
                 for buffer in buffers:
                     buffer.close()
 
+    def _prepare_fused_disk(self, layer, first_group, sizes, initial):
+        with self.measure_wall("layout_prepare"):
+            plans = []
+            if initial and self._native_plan is not None:
+                for row, counts in enumerate(sizes.numpy()):
+                    group = first_group + row
+                    entry = self._native_plan[f"{layer}_{group}"]
+                    if entry["signature"] != fingerprint(counts):
+                        raise ValueError(f"Learned plan does not match cluster sizes for layer {layer}, group {group}")
+                    plans.append(entry["pages"])
+            self.wave_buffer[layer].prepare_disk_write(first_group, sizes, self._hyperpage_mode, plans)
+
+    def _write_fused_disk(self, layer, first_group, groups, profile_key):
+        native = self._native_disk
+        start = self._sync_now()
+        with self.measure_wall("aio_write"):
+            native.write_fused(layer, first_group, groups, self._disk_fds[layer][0])
+        self._prof_add(profile_key, start)
+        self._io_write_bytes = native.write_bytes
+        self._disk_write_ops = native.write_ops
+
     def _flush_disk_construction(self, layer_idx):
         """Write the layer that just finished page organization."""
         if not self.disk_kv or self._disk_pending is None:
@@ -670,6 +797,13 @@ class retroinfer_cache(KV_Cache):
         self._disk_pending = None
         first_group = start_bdx * self.kv_head
         group_count = bsz * self.kv_head
+        if self._native_disk is not None:
+            self._native_disk.finish_construction(layer_idx, first_group, group_count)
+            if self._pq_books is not None:
+                self.wave_buffer[layer_idx].clear_pq_input()
+        if self._native_disk is not None and self._disk_layout != "split":
+            self._write_fused_disk(layer_idx, first_group, group_count, "prefill_aio_write")
+            return
         if self._aligned_pages is not None:
             self._write_aligned(layer_idx, first_group, cluster_sizes, np.zeros(group_count, dtype=np.int64),
                                 "prefill_aio_write")
@@ -688,6 +822,9 @@ class retroinfer_cache(KV_Cache):
         """Append newly clustered vectors to the existing layer files."""
         if not self.disk_kv:
             return
+        if self._native_disk is not None and self._disk_layout != "split":
+            self._write_fused_disk(layer_idx, 0, self.batch_groups, "decode_aio_update")
+            return
         sizes = cluster_sizes.numpy()
         filled = self._group_filled[layer_idx]
         if self._aligned_pages is not None:
@@ -702,9 +839,29 @@ class retroinfer_cache(KV_Cache):
             self._write_disk_operations(ops, "decode_aio_update")
         filled += sizes.sum(axis=1)
 
+    def _stage_native_misses(self, layer):
+        native = self._native_disk
+        with self.measure_wall("prepare_read"):
+            fds = self._disk_fds[layer]
+            has_reads = self.wave_buffer[layer].prepare_disk_reads(fds[0], fds[-1], *self._stage_addresses)
+        if not has_reads:
+            return
+        start = self._sync_now()
+        with self.measure_wall("aio_read"):
+            native.read()
+        self._prof_add("decode_aio_read", start)
+        self._io_read_bytes = native.read_bytes
+        self._disk_read_pages = native.logical_reads
+        self._disk_read_ops = native.read_ops
+        with self.measure_wall("unpack_pages"):
+            native.unpack(*self._stage_addresses)
+
     def _stage_misses(self, layer_idx):
         """Read this layer's cache misses into the existing pinned K/V buffers."""
         if not self.disk_kv:
+            return
+        if self._native_disk is not None:
+            self._stage_native_misses(layer_idx)
             return
         with self.measure_wall("prepare_read"):
             nums, ids, lengths, starts = self._miss_arrays[layer_idx]
@@ -946,6 +1103,23 @@ class retroinfer_cache(KV_Cache):
             self._prof_add("prefill_gpu_alloc", alloc_start)
     
 
+    def _set_layer_pq_codes(self, layer, first_group, keys, fit):
+        groups = keys.shape[0]
+        last_group = first_group + groups
+        if fit:
+            with self.measure_wall("pq_train"):
+                books = fit_key_pq(keys)
+                if self._pq_books[layer] is None:
+                    self._pq_books[layer] = torch.empty(
+                        (self.batch_groups, *books.shape[1:]), dtype=torch.float32
+                    )
+                self._pq_books[layer][first_group:last_group].copy_(books.cpu())
+        else:
+            books = self._pq_books[layer][first_group:last_group].to(keys.device)
+        with self.measure_wall("pq_encode"):
+            codes = encode_keys(keys, books).cpu()
+            self.wave_buffer[layer].set_pq_input(codes, self._pq_books[layer])
+
     def prefill_update_kv_cache(self, query_states, key_states, value_states, layer_idx, start_bdx): 
         """
         Update the key & value cache per layer during prefilling.
@@ -1029,6 +1203,8 @@ class retroinfer_cache(KV_Cache):
                 # cluster results will be used to organize the offload KV cache
                 self.cluster_size_cpu = _cluster_size.cpu().contiguous()    # (bsz*group_num, n_centroids)
                 self.clusters_cpu = _clusters.cpu().contiguous()            # (bsz*group_num, n_centroids, max_cluster_size)
+            if self._pq_books is not None:
+                self._set_layer_pq_codes(layer_idx, start_bdx * self.kv_head, self.temp_keys, fit=True)
         else:   # do not build index during prefilling
             assert valid_start == 0, f"Requests in the same batch should have the same length."
             end_bdx = start_bdx + bsz
@@ -1060,6 +1236,9 @@ class retroinfer_cache(KV_Cache):
                 self._prof["prefill_offload_wait"] = (
                     self._prof.get("prefill_offload_wait", 0.0) + time.perf_counter() - start
                 )
+            fused_disk = self._native_disk is not None and self._disk_layout != "split"
+            if fused_disk:
+                self._prepare_fused_disk(layer_idx, start_bdx * self.kv_head, self.cluster_size_cpu, initial=True)
             with wall("organize_submit"):
                 # async organize kv
                 self.wave_buffer[layer_idx].async_construction(
@@ -1069,7 +1248,8 @@ class retroinfer_cache(KV_Cache):
                 )
                 if self.disk_kv:
                     groups = int(self.clusters_cpu.shape[0])
-                    self._disk_pending = (layer_idx, start_bdx, groups // self.kv_head, self.cluster_size_cpu.numpy())
+                    sizes = None if fused_disk else self.cluster_size_cpu.numpy()
+                    self._disk_pending = (layer_idx, start_bdx, groups // self.kv_head, sizes)
 
 
     def _update_kv_cache(self):
@@ -1120,6 +1300,10 @@ class retroinfer_cache(KV_Cache):
             # update wave buffer
             cluster_size_cpu = _cluster_size.cpu().contiguous()
             self.copyevents[self.layer_mapping[str(ldx)]].synchronize()
+            if self._native_disk is not None and self._disk_layout != "split":
+                self._prepare_fused_disk(ldx, 0, cluster_size_cpu, initial=False)
+            if self._pq_books is not None:
+                self._set_layer_pq_codes(ldx, 0, update_keys, fit=self._pq_books[ldx] is None)
             self.wave_buffer[ldx].update_kv(
                 self.offload_update_keys,           # (batch_size*kv_head, UPDATE_SEGMENT, dim)
                 self.offload_update_values,         # (batch_size*kv_head, UPDATE_SEGMENT, dim)
@@ -1127,6 +1311,8 @@ class retroinfer_cache(KV_Cache):
                 cluster_size_cpu,   # (batch_size*kv_head, UPDATE_CENTROIDS)
                 self.cluster_ids                    # (batch_size*kv_head, new_nprobe)
             )
+            if self._pq_books is not None:
+                self.wave_buffer[ldx].clear_pq_input()
             self._flush_disk_update(ldx, cluster_size_cpu)
         
         # reset current device (layer 0)
@@ -1279,6 +1465,11 @@ class retroinfer_cache(KV_Cache):
                 es_out, es_lse = None, None
         self._prof_add("decode_estimate", part)
         
+        if self._pq_books is not None:
+            with wall("pq_query"):
+                host_query = queries.reshape(self.batch_groups, self.group_size, self.head_dim).cpu().float()
+                self.wave_buffer[layer_idx].set_pq_query(host_query)
+
         # access cache and submit cache update jobs to thread pool
         part = self._sync_now()
         with wall("page_table"):

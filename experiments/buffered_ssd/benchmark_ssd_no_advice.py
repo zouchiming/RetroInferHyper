@@ -56,12 +56,22 @@ def install_measurement():
             cache.bench_aio = {}
         before = proc_io()
         counter = Counter()
-        cache._aio.bench_counter = counter
+        native = cache._native_disk
+        if os.environ.get("RI_SSD_REQUIRE_CPP") == "1" and native is None:
+            raise RuntimeError("Expected native C++ buffered KV")
+        if native is None:
+            cache._aio.bench_counter = counter
+        else:
+            submit_before, getevents_before = native.submit_s, native.getevents_s
         try:
             with original_phase(cache, name):
                 yield
         finally:
-            cache._aio.bench_counter = None
+            if native is None:
+                cache._aio.bench_counter = None
+            else:
+                counter["io_submit"] = (native.submit_s - submit_before) * 1e9
+                counter["io_getevents"] = (native.getevents_s - getevents_before) * 1e9
             after = proc_io()
             cache.bench_proc[name] = {field: after[field] - before[field] for field in before}
             cache.bench_aio[name] = counter
@@ -99,10 +109,18 @@ def main():
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--tokens', type=int, default=33)
     parser.add_argument('--model', default=MODEL)
+    lookup_args = parser.add_mutually_exclusive_group()
+    lookup_args.add_argument('--compare-lookups', action='store_true',
+                             help='Compare both lookups in the same model process')
+    lookup_args.add_argument('--lookup-only', choices=('baseline', 'optimized'),
+                             help='Profile just one lookup variant')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if any((args.out / f'bench_{mode}.jsonl').exists() for mode in MODES):
         parser.error('Choose an output directory with no existing benchmark JSONL files')
+    if args.compare_lookups or args.lookup_only:
+        os.environ['RI_SSD_REQUIRE_CPP'] = '1'
+        os.environ['RI_SSD_LOOKUP_PROFILE'] = '1'
     install_measurement()
     tokenizer = load_tokenizer(args.model)
     contexts = tuple(map(int, args.contexts.split(',')))
@@ -114,7 +132,9 @@ def main():
     length = max(inputs.input_ids.shape[1] for inputs, _ in prompts.values())
     model = load_model(args.model, length + args.tokens, torch.bfloat16, 'cuda:0')
 
-    def run(context, mode, trial, warmup=False):
+    def run(context, mode, trial, warmup=False, lookup=None):
+        if lookup is not None:
+            os.environ['RI_SSD_LOOKUP_MODE'] = lookup
         inputs, expected = prompts[context]
         input_len = inputs.input_ids.shape[1]
         seed_prefill()
@@ -142,18 +162,26 @@ def main():
                    end_to_end_s=metrics['prefilling_s']+metrics['decoding_s'], expected=expected,
                    correct=bool(number and number[0] == expected), output=output,
                    output_sha256=hashlib.sha256(np.asarray(tokens, dtype='<i8').tobytes()).hexdigest(), metrics=metrics)
+        if lookup is not None:
+            row['lookup_mode'] = lookup
         print('BENCHRESULT ' + json.dumps(row, ensure_ascii=False), flush=True)
         with (args.out / f'bench_{mode}.jsonl').open('a', encoding='utf-8') as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + '\n')
 
+    lookups = ('baseline', 'optimized') if args.compare_lookups else (args.lookup_only,)
     for context in contexts:
-        run(context, 'split', 0, warmup=True)
+        for lookup in lookups:
+            run(context, 'split', 0, warmup=True, lookup=lookup)
     for trial in range(args.repeats):
         order = MODES[trial % len(MODES):] + MODES[:trial % len(MODES)]
         ordered_contexts = contexts if trial % 2 == 0 else contexts[::-1]
         for context in ordered_contexts:
             for mode in order:
-                run(context, mode, trial)
+                variant_order = lookups
+                if (trial + MODES.index(mode) + contexts.index(context)) % 2:
+                    variant_order = lookups[::-1]
+                for lookup in variant_order:
+                    run(context, mode, trial, lookup=lookup)
 
 
 if __name__ == '__main__':

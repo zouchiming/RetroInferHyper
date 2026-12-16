@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <omp.h>
 #include "thread_pool.hpp"
+#include "buffered_disk_kv.hpp"
+#include "hyperpage_pq.hpp"
+#include "pq_page_cache.hpp"
+#include <pybind11/stl.h>
 
 #define PRE_ALLOCATED_NUM 4
 
@@ -38,6 +42,7 @@ class ThreadPool {
 struct ClusterDescriptor {
     bool inBlockCache = false;      // whether the cluster is in the block cache
     int* GPUBlockIDs = nullptr;     // GPU block ids of the cluster, can be incontiguous
+    int PQPageBegin = 0;
     int CPUStartIndex = 0;          // start CPU vector index of the cluster
     int BlockNum = 0;               // number of blocks of the cluster
     int LastBlockSize = 0;          // valid vector number of the last block (only last block may be not full)
@@ -58,6 +63,7 @@ private:
     int hit_num = 0;                    // number of hit keys
     int64_t* _miss_keys = nullptr;      // missing keys
     int64_t* _hit_keys = nullptr;       // hit keys
+    std::vector<int> _miss_offsets;   // staging offset of each full, admissible cluster
 
     inline void removeLeastRecentlyUsed() noexcept {
         if (lru_keys.empty()) return;
@@ -77,7 +83,7 @@ private:
 public:
     BufferManager(int capacity, int nprobe, int block_size, int max_consider_block, ClusterDescriptor* cluster_descriptors)
      : capacity(capacity), block_size(block_size), max_consider_block(max_consider_block),
-     cluster_descriptors(cluster_descriptors) {
+     cluster_descriptors(cluster_descriptors), _miss_offsets(nprobe) {
         // set free block ids
         free_block_ids.reserve(capacity);
         for (int i = 0; i < capacity; ++i) {
@@ -146,7 +152,8 @@ public:
         for (int i = 0; i < admiss_num; ++i) {
             const int64_t& key = _miss_keys[i];
             auto& cluster_descriptor = cluster_descriptors[key];
-            
+
+            update_cumsum = _miss_offsets[i];
             cluster_descriptor.inBlockCache = true;
 
             auto free_it = free_block_ids.begin();
@@ -189,7 +196,8 @@ public:
     inline std::tuple<int, int, int, int> batch_access(
         const int64_t* keys, const int num, 
         int* hit_block_ids, int* hit_block_sizes, int* hit_block_sizes_cumsum,
-        int* miss_block_ids, int* miss_block_sizes, int* miss_block_sizes_cumsum
+        int* miss_block_ids, int* miss_block_sizes, int* miss_block_sizes_cumsum,
+        HyperPagePQ* pq, int head
     ) noexcept {
         if (num == 0) {
             return { 0, 0, 0, 0 };
@@ -214,8 +222,25 @@ public:
                 break;
             }
             
-            // miss keys, copy from CPU
+            if (cluster_descriptor.BlockNum == 0) continue;
+            // A partial cluster can be used this step but cannot enter the whole-cluster LRU.
             if (!cluster_descriptor.inBlockCache) {
+                const auto* selected = pq ? pq->select_pages(head, i, cluster_descriptor.CPUStartIndex,
+                                                             cluster_descriptor.BlockNum,
+                                                             cluster_descriptor.LastBlockSize, block_size) : nullptr;
+                if (selected != nullptr) {
+                    for (const auto& page : *selected) {
+                        const int size = page.index + 1 == cluster_descriptor.BlockNum
+                            ? cluster_descriptor.LastBlockSize : block_size;
+                        miss_block_ids[miss_block_num] = cluster_descriptor.CPUStartIndex + page.index * block_size;
+                        miss_block_sizes[miss_block_num] = size;
+                        miss_block_sizes_cumsum[miss_block_num] = miss_cumsum;
+                        miss_cumsum += size;
+                        ++miss_block_num;
+                    }
+                    continue;
+                }
+                _miss_offsets[miss_num] = miss_cumsum;
                 _miss_keys[miss_num++] = key;
                 int CPUStartID = cluster_descriptor.CPUStartIndex;
                 for (int j = 0; j < cluster_descriptor.BlockNum - 1; ++j) {
@@ -258,6 +283,128 @@ public:
 
 
 class WaveBufferCPU {
+    std::shared_ptr<BufferedDiskKV> disk_;
+    std::unique_ptr<HyperPagePQ> pq_;
+    std::vector<PQPageCache> pq_cache_;
+    std::vector<int> pq_next_page_;
+    std::vector<int64_t> pq_hits_, pq_misses_;
+    int disk_layer_ = 0;
+    using Clock = std::chrono::steady_clock;
+    std::vector<std::pair<Clock::time_point, Clock::time_point>> lookup_span_;
+
+public:
+    void attach_buffered_disk(std::shared_ptr<BufferedDiskKV> disk, int layer) {
+        disk_ = std::move(disk);
+        disk_layer_ = layer;
+    }
+
+    void enable_pq(int stride, int queries_per_head, int keep_percent, int protect_clusters, bool page_cache) {
+        TORCH_CHECK(disk_ && disk_->hyper() && dim == 128 && block_size == 8 && 
+                    stride > 0 && queries_per_head > 0 && keep_percent > 0 && keep_percent < 100 &&
+                    protect_clusters >= 0, "Unsupported HyperPage PQ configuration");
+        pq_ = std::make_unique<HyperPagePQ>(batch_groups, stride, queries_per_head, buffer_size,
+                                           keep_percent, protect_clusters);
+        pq_hits_.resize(batch_groups);
+        pq_misses_.resize(batch_groups);
+        if (page_cache) enable_page_cache(stride);
+    }
+    void enable_page_cache(int stride) {
+        TORCH_CHECK(disk_ && disk_->hyper() && stride > 0 && pq_cache_.empty(), "Invalid page cache setup");
+        pq_hits_.resize(batch_groups);
+        pq_misses_.resize(batch_groups);
+        pq_next_page_.resize(batch_groups);
+        pq_cache_.reserve(batch_groups);
+        const int page_limit = (stride + (block_size - 1) * final_n_centroids) / block_size;
+        for (int i = 0; i < batch_groups; ++i)
+            pq_cache_.emplace_back(capacity, page_limit, buffer_size);
+    }
+    void set_pq_input(const torch::Tensor& codes, const torch::Tensor& books) { pq_->set_input(codes, books); }
+    void clear_pq_input() { pq_->clear_input(); }
+    void set_pq_query(const torch::Tensor& query) { pq_->set_query(query); }
+
+    torch::Tensor save_pq_codes() const {
+        TORCH_CHECK(pq_, "WaveBuffer has no PQ codes");
+        return pq_->save_codes();
+    }
+
+    void load_pq_codes(const torch::Tensor& codes, const torch::Tensor& books) {
+        TORCH_CHECK(pq_, "WaveBuffer has no PQ codes");
+        pq_->load_codes(codes, books);
+    }
+
+    torch::Tensor save_disk_locations() {
+        TORCH_CHECK(disk_ && disk_->hyper(), "WaveBuffer has no HyperPage map");
+        auto locations = torch::empty({disk_->groups(), disk_->stride()}, torch::dtype(torch::kInt32));
+        disk_->save_locations(disk_layer_, locations.data_ptr<int>());
+        return locations;
+    }
+
+    void load_disk_index(const torch::Tensor& cluster_sizes, const torch::Tensor& locations) {
+        TORCH_CHECK(disk_ && last_n_centroids == 0 && cluster_sizes.device().is_cpu() &&
+                    cluster_sizes.is_contiguous() && cluster_sizes.scalar_type() == at::kInt &&
+                    cluster_sizes.dim() == 2 && cluster_sizes.size(0) == batch_groups &&
+                    cluster_sizes.size(1) > 0 && cluster_sizes.size(1) <= final_n_centroids,
+                    "Invalid checkpoint cluster sizes");
+        const int columns = cluster_sizes.size(1);
+        const int* counts = cluster_sizes.data_ptr<int>();
+        for (int head = 0; head < batch_groups; ++head) {
+            int offset = 0, page = 0;
+            auto* descriptors = cluster_descriptors + int64_t(head) * final_n_centroids;
+            for (int c = 0; c < columns; ++c) {
+                const int size = counts[head * columns + c];
+                TORCH_CHECK(size >= 0 && size <= disk_->stride() - offset, "Invalid cluster range in checkpoint");
+                auto& entry = descriptors[c];
+                entry.CPUStartIndex = offset;
+                entry.BlockNum = (size + block_size - 1) / block_size;
+                entry.LastBlockSize = (size % block_size) ? size % block_size : block_size;
+                entry.PQPageBegin = page;
+                if (entry.BlockNum > PRE_ALLOCATED_NUM) {
+                    auto* slots = new int[entry.BlockNum];
+                    delete[] entry.GPUBlockIDs;
+                    entry.GPUBlockIDs = slots;
+                }
+                offset += size;
+                page += entry.BlockNum;
+            }
+            last_seq_lengths[head] = offset;
+            if (!pq_cache_.empty()) pq_next_page_[head] = page;
+        }
+        if (disk_->hyper()) {
+            TORCH_CHECK(locations.device().is_cpu() && locations.is_contiguous() &&
+                        locations.scalar_type() == at::kInt && locations.dim() == 2 &&
+                        locations.size(0) == batch_groups && locations.size(1) == disk_->stride(),
+                        "Invalid checkpoint page map");
+            disk_->load_locations(disk_layer_, locations.data_ptr<int>());
+        }
+        last_n_centroids = columns;
+    }
+    std::array<double, 8> pq_stats() const {
+        std::array<double, 8> result{};
+        if (pq_) {
+            const auto stats = pq_->stats();
+            std::copy(stats.begin(), stats.end(), result.begin());
+        }
+        for (int head = 0; head < batch_groups; ++head) {
+            result[5] += pq_hits_[head];
+            result[6] += pq_misses_[head];
+        }
+        for (const auto& cache : pq_cache_) result[7] += cache.resident_bytes();
+        return result;
+    }
+
+    bool prepare_disk_reads(int k_fd, int v_fd, uintptr_t stage_k, uintptr_t stage_v) {
+        disk_->prepare_reads(disk_layer_, k_fd, v_fd, reinterpret_cast<char*>(stage_k),
+                             reinterpret_cast<char*>(stage_v), miss_block_nums, miss_block_ids,
+                             miss_block_sizes, miss_block_sizes_cumsum, buffer_size);
+        return disk_->has_reads();
+    }
+
+    void prepare_disk_write(int first_group, const torch::Tensor& sizes, const std::string& mode,
+                            const std::vector<std::vector<std::vector<int>>>& plans) {
+        disk_->prepare_write(disk_layer_, first_group, sizes.data_ptr<int>(), sizes.size(0),
+                             sizes.size(1), mode, plans);
+    }
+
 private:
     const int batch_size;   // total batch size
     const int group_num;    // kv_head_num
@@ -332,6 +479,7 @@ public:
         // count valid threads and groups per thread
         int min_group_per_thread = 1;
         num_threads = std::min(threads, (batch_groups + min_group_per_thread - 1) / min_group_per_thread);
+        lookup_span_.resize(num_threads);
         group_per_thread = (batch_groups + num_threads - 1) / num_threads;
 
         ivf_key_array = nullptr;
@@ -519,10 +667,13 @@ public:
             int* invlists_size = cluster_size_ptr + idx * n_centroids;
             uint16_t* values = input_value_ptr + idx * input_seq_length * dim;
             uint16_t* keys = input_key_ptr + idx * input_seq_length * dim;
-            uint16_t* parse_key = ivf_key_array + (current_start_batch * group_num + idx) * output_seq_length * dim;
-            uint16_t* parse_value = ivf_value_array + (current_start_batch * group_num + idx) * output_seq_length * dim;
+            uint16_t* parse_key = ivf_key_array ? ivf_key_array + (current_start_batch * group_num + idx) * output_seq_length * dim : nullptr;
+            uint16_t* parse_value = ivf_value_array ? ivf_value_array + (current_start_batch * group_num + idx) * output_seq_length * dim : nullptr;
 
             // organize keys & values by clusters
+            const int disk_group = current_start_batch * group_num + idx;
+            const bool fused = disk_ && disk_->fused();
+            int full_page = disk_ ? disk_->begin_copy(disk_layer_, disk_group) : 0;
             int start_idx = 0;
             for (int i = 0; i < n_centroids; ++i) {
                 int list_size = invlists_size[i];  // actual list size, count by vectors
@@ -537,17 +688,29 @@ public:
                 }
                 cluster_descriptors_group[i].CPUStartIndex = start_idx;
                 cluster_descriptors_group[i].BlockNum = block_num;
+                if (!pq_cache_.empty()) {
+                    cluster_descriptors_group[i].PQPageBegin = pq_next_page_[disk_group];
+                    pq_next_page_[disk_group] += block_num;
+                }
                 cluster_descriptors_group[i].LastBlockSize = list_size % block_size == 0 ? block_size : list_size % block_size;
 
                 // copy KV vectors
-                for (int j = 0; j < list_size; ++j) {
-                    int kv_id = invlists[i * max_cluster_size + j];
-                    memcpy(parse_value + (start_idx + j) * dim, values + kv_id * dim, dim * sizeof(uint16_t));
-                    memcpy(parse_key + (start_idx + j) * dim, keys + kv_id * dim, dim * sizeof(uint16_t));
+                if (pq_ && list_size)
+                    pq_->organize(disk_group, idx, start_idx, invlists + i * max_cluster_size, list_size);
+                if (fused) {
+                    disk_->copy_cluster(disk_layer_, disk_group, start_idx, list_size,
+                                        invlists + i * max_cluster_size, keys, values, full_page);
+                } else {
+                    for (int j = 0; j < list_size; ++j) {
+                        int kv_id = invlists[i * max_cluster_size + j];
+                        memcpy(parse_value + (start_idx + j) * dim, values + kv_id * dim, dim * sizeof(uint16_t));
+                        memcpy(parse_key + (start_idx + j) * dim, keys + kv_id * dim, dim * sizeof(uint16_t));
+                    }
                 }
 
                 start_idx += list_size;
             }
+            if (disk_) disk_->end_copy(disk_layer_, disk_group);
             last_seq_lengths[current_start_batch * group_num + idx] = start_idx;
         }
     }
@@ -627,10 +790,13 @@ public:
 
             uint16_t* values = input_value_ptr + idx * input_seq_length * dim;
             uint16_t* keys = input_key_ptr + idx * input_seq_length * dim;
-            uint16_t* parse_key = ivf_key_array + idx * output_seq_length * dim;
-            uint16_t* parse_value = ivf_value_array + idx * output_seq_length * dim;
+            uint16_t* parse_key = ivf_key_array ? ivf_key_array + idx * output_seq_length * dim : nullptr;
+            uint16_t* parse_value = ivf_value_array ? ivf_value_array + idx * output_seq_length * dim : nullptr;
             
             // parse clusters
+            const int disk_group = idx;
+            const bool fused = disk_ && disk_->fused();
+            int full_page = disk_ ? disk_->begin_copy(disk_layer_, disk_group) : 0;
             int start_idx = last_seq_lengths[idx];
             for (int i = 0; i < n_centroids; ++i) {
                 int list_size = invlists_size[i];
@@ -645,17 +811,29 @@ public:
                 }
                 cluster_descriptors_group[i].CPUStartIndex = start_idx;
                 cluster_descriptors_group[i].BlockNum = block_num;
+                if (!pq_cache_.empty()) {
+                    cluster_descriptors_group[i].PQPageBegin = pq_next_page_[disk_group];
+                    pq_next_page_[disk_group] += block_num;
+                }
                 cluster_descriptors_group[i].LastBlockSize = list_size % block_size == 0 ? block_size : list_size % block_size;
 
                 // organize keys & values by clusters
-                for (int j = 0; j < list_size; ++j) {
-                    int kv_id = invlists[i * max_cluster_size + j];
-                    memcpy(parse_value + (start_idx + j) * dim, values + kv_id * dim, dim * sizeof(uint16_t));
-                    memcpy(parse_key + (start_idx + j) * dim, keys + kv_id * dim, dim * sizeof(uint16_t));
+                if (pq_ && list_size)
+                    pq_->organize(disk_group, idx, start_idx, invlists + i * max_cluster_size, list_size);
+                if (fused) {
+                    disk_->copy_cluster(disk_layer_, disk_group, start_idx, list_size,
+                                        invlists + i * max_cluster_size, keys, values, full_page);
+                } else {
+                    for (int j = 0; j < list_size; ++j) {
+                        int kv_id = invlists[i * max_cluster_size + j];
+                        memcpy(parse_value + (start_idx + j) * dim, values + kv_id * dim, dim * sizeof(uint16_t));
+                        memcpy(parse_key + (start_idx + j) * dim, keys + kv_id * dim, dim * sizeof(uint16_t));
+                    }
                 }
 
                 start_idx += list_size;
             }
+            if (disk_) disk_->end_copy(disk_layer_, disk_group);
             last_seq_lengths[idx] = start_idx;  // update current sequence length for this group
         }
     }
@@ -702,12 +880,68 @@ public:
 
 
 
+    void batch_access_pq_pages(int head) {
+        auto& cache = pq_cache_[head];
+        cache.begin_access();
+        const auto* desc = cluster_descriptors + int64_t(head) * final_n_centroids;
+        const auto* query_clusters = searched_clusters_ptr + head * nprobe;
+        const int base = head * buffer_size;
+        int h = 0, m = 0, h_vectors = 0, m_vectors = 0, considered = 0;
+        for (int rank = 0; rank < nprobe; ++rank) {
+            const auto& cluster = desc[query_clusters[rank]];
+            const int blocks = cluster.BlockNum;
+            considered += blocks;
+            if (considered > buffer_size) break;
+            bool all_cached = true;
+            for (int block = 0; block < blocks; ++block) {
+                if (cache.slot(cluster.PQPageBegin + block) < 0) {
+                    all_cached = false;
+                    break;
+                }
+            }
+            const auto* selection = all_cached || !pq_ ? nullptr : pq_->select_pages(
+                head, rank, cluster.CPUStartIndex, blocks, cluster.LastBlockSize, block_size);
+            size_t next = 0;
+            for (int block = 0; block < blocks; ++block) {
+                const bool selected = selection == nullptr ||
+                    (next < selection->size() && (*selection)[next].index == block);
+                if (selected && selection != nullptr) ++next;
+                const int page = cluster.PQPageBegin + block;
+                const int size = block + 1 == blocks ? cluster.LastBlockSize : block_size;
+                const int slot_id = cache.slot(page);
+                if (slot_id >= 0) {
+                    cache.hit(slot_id);
+                    hit_block_ids[base+h] = slot_id;
+                    hit_block_sizes[base+h] = size;
+                    hit_block_sizes_cumsum[base+h] = h_vectors;
+                    h_vectors += size;
+                    ++h;
+                } else if (selected) {
+                    cache.miss(page, size, m_vectors);
+                    miss_block_ids[base+m] = cluster.CPUStartIndex + block * block_size;
+                    miss_block_sizes[base+m] = size;
+                    miss_block_sizes_cumsum[base+m] = m_vectors;
+                    m_vectors += size;
+                    ++m;
+                }
+            }
+        }
+        hit_block_nums[head] = h;
+        miss_block_nums[head] = m;
+        pq_hits_[head] += h;
+        pq_misses_[head] += m;
+    }
+
     void batch_access(void* para) {
         int thread_idx = reinterpret_cast<std::intptr_t>(para);
         int _start = thread_idx * group_per_thread;
         int _end = std::min((thread_idx + 1) * group_per_thread, batch_groups);
 
         for (int i = _start; i < _end; ++i) {
+            if (!pq_cache_.empty()) {
+                batch_access_pq_pages(i);
+                continue;
+            }
             // used for hit keys
             auto hit_block_ids_group = hit_block_ids + i * buffer_size;
             auto hit_block_sizes_group = hit_block_sizes + i * buffer_size;
@@ -723,7 +957,7 @@ public:
                                                                                               hit_block_sizes_cumsum_group,
                                                                                               miss_block_ids_group,
                                                                                               miss_block_sizes_group,
-                                                                                              miss_block_sizes_cumsum_group);
+                                                                                              miss_block_sizes_cumsum_group, pq_.get(), i);
             // std::fill(hit_block_ids_group + hit_block_num, hit_block_ids_group + buffer_size, -1);
             // std::fill(hit_block_sizes_group + hit_block_num, hit_block_sizes_group + buffer_size, 0);
             // std::fill(hit_block_sizes_cumsum_group + hit_block_num, hit_block_sizes_cumsum_group + buffer_size, hit_block_sizes_cumsum_group[hit_block_num - 1]);
@@ -733,6 +967,10 @@ public:
 
             hit_block_nums[i] = hit_block_num;
             miss_block_nums[i] = miss_block_num;
+            if (pq_) {
+                pq_hits_[i] += hit_block_num;
+                pq_misses_[i] += miss_block_num;
+            }
         }
     }
 
@@ -745,6 +983,11 @@ public:
             auto update_cache_block_ids_group = update_cache_indices + i * buffer_size;
             auto update_block_sizes_group = update_block_sizes + i * buffer_size;
             auto update_buffer_indices_group = update_buffer_indices + i * buffer_size;
+            if (!pq_cache_.empty()) {
+                update_block_nums[i] = pq_cache_[i].update(update_buffer_indices_group, update_block_sizes_group,
+                                                           update_cache_block_ids_group);
+                continue;
+            }
             auto [admiss_num, update_block_num] = caches[i]->batch_update(update_cache_block_ids_group,
                                                                           update_block_sizes_group,
                                                                           update_buffer_indices_group);
@@ -768,25 +1011,48 @@ public:
     }
 
     void para_batch_access() {
-        // create tasks
+        const bool profile = disk_ && disk_->profile_lookup;
+        auto begin = profile ? Clock::now() : Clock::time_point{};
         pool_->LockQueue();
         for (int i = 0; i < num_threads; ++i) {
-            pool_->QueueJobWOLock([this](void* para) { this->batch_access(para); }, 
-                                  reinterpret_cast<void*>(static_cast<std::intptr_t>(i)));
+            pool_->QueueJobWOLock([this, profile](void* para) {
+                if (profile) {
+                    const auto tid = reinterpret_cast<std::intptr_t>(para);
+                    lookup_span_[tid].first = Clock::now();
+                    batch_access(para);
+                    lookup_span_[tid].second = Clock::now();
+                } else {
+                    batch_access(para);
+                }
+            }, reinterpret_cast<void*>(static_cast<std::intptr_t>(i)));
         }
         pool_->AddNumTask(num_threads);
         pool_->UnlockQueue();
         pool_->NotifyAll();
+        if (profile) {
+            ++disk_->page_pool_batches;
+            disk_->lookup_elapsed(disk_->page_lookup_enqueue_s, begin);
+            begin = Clock::now();
+        }
         pool_->Wait();
+        if (profile) {
+            disk_->lookup_elapsed(disk_->page_lookup_wait_s, begin);
+            auto first = Clock::time_point::max();
+            auto last = Clock::time_point::min();
+            for (const auto& [start, end] : lookup_span_) {
+                first = std::min(first, start);
+                last = std::max(last, end);
+            }
+            disk_->page_lookup_scan_s += std::chrono::duration<double>(last - first).count();
+            begin = Clock::now();
+        }
 
-        // submit aysnc update tasks
         pool_->LockQueue();
-        pool_->QueueJobWOLock([this](void* para) { this->para_batch_updata(); }, nullptr);
+        pool_->QueueJobWOLock([this](void*) { para_batch_updata(); }, nullptr);
         pool_->AddNumTask(1);
         pool_->UnlockQueue();
         pool_->NotifyOne();
-        
-        return;
+        if (profile) disk_->lookup_elapsed(disk_->page_update_enqueue_s, begin);
     }
 
     void sync() {
@@ -815,12 +1081,89 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("ivf_key"), py::arg("ivf_value"), py::arg("input_keys"), py::arg("input_values"))
         .def("async_construction", &WaveBufferCPU::async_construction, 
             py::arg("clusters"), py::arg("cluster_size"), py::arg("start_bdx"))
+        .def("attach_buffered_disk", &WaveBufferCPU::attach_buffered_disk)
+        .def("enable_pq", &WaveBufferCPU::enable_pq)
+        .def("enable_page_cache", &WaveBufferCPU::enable_page_cache)
+        .def("set_pq_input", &WaveBufferCPU::set_pq_input)
+        .def("clear_pq_input", &WaveBufferCPU::clear_pq_input)
+        .def("set_pq_query", &WaveBufferCPU::set_pq_query)
+        .def("save_pq_codes", &WaveBufferCPU::save_pq_codes)
+        .def("load_pq_codes", &WaveBufferCPU::load_pq_codes)
+        .def("save_disk_locations", &WaveBufferCPU::save_disk_locations)
+        .def("load_disk_index", &WaveBufferCPU::load_disk_index)
+        .def("pq_stats", &WaveBufferCPU::pq_stats)
+        .def("prepare_disk_reads", &WaveBufferCPU::prepare_disk_reads)
+        .def("prepare_disk_write", &WaveBufferCPU::prepare_disk_write)
         .def("construction_sync", &WaveBufferCPU::construction_sync)
         .def("update_kv", &WaveBufferCPU::update_kv, 
             py::arg("update_keys"), py::arg("update_values"), py::arg("clusters"), py::arg("cluster_size"), py::arg("searched_clusters"))
         .def("batch_access", &WaveBufferCPU::para_batch_access)
         .def("sync", &WaveBufferCPU::sync);
     
+    py::class_<BufferedDiskKV, std::shared_ptr<BufferedDiskKV>>(m, "BufferedDiskKV")
+        .def(py::init<const std::string&, int, int, int, int, int, int>())
+        .def("file_bytes", &BufferedDiskKV::file_bytes)
+        .def("configure_lookup", &BufferedDiskKV::configure_lookup)
+        .def("lookup_stats", [](const BufferedDiskKV& io) {
+            py::dict result;
+            result["read_map_s"] = io.read_map_s;
+            result["read_dedup_s"] = io.read_dedup_s;
+            result["read_sort_s"] = io.read_sort_s;
+            result["read_ops_s"] = io.read_ops_s;
+            result["page_lookup_enqueue_s"] = io.page_lookup_enqueue_s;
+            result["page_lookup_wait_s"] = io.page_lookup_wait_s;
+            result["page_lookup_scan_s"] = io.page_lookup_scan_s;
+            result["page_update_enqueue_s"] = io.page_update_enqueue_s;
+            result["page_pool_batches"] = io.page_pool_batches;
+            return result;
+        })
+        .def("metadata_bytes", &BufferedDiskKV::metadata_bytes)
+        .def("write_buffer_bytes", &BufferedDiskKV::write_buffer_bytes)
+        .def("close", &BufferedDiskKV::close)
+        .def("make_read_only", &BufferedDiskKV::make_read_only)
+        .def("configure_host_read_cache", &BufferedDiskKV::configure_host_read_cache)
+        .def("host_read_stats", [](const BufferedDiskKV& aio) {
+            const auto& cache = aio.host_cache_stats();
+            py::dict result;
+            result["capacity_bytes"] = cache.capacity();
+            result["resident_bytes"] = cache.resident;
+            result["peak_bytes"] = cache.peak;
+            result["entries"] = cache.entry_count();
+            result["hit_ops"] = cache.hit_ops;
+            result["hit_bytes"] = cache.hit_bytes;
+            result["miss_ops"] = cache.miss_ops;
+            result["miss_bytes"] = cache.miss_bytes;
+            result["eviction_ops"] = cache.eviction_ops;
+            result["eviction_bytes"] = cache.eviction_bytes;
+            result["kernel_evict_calls"] = cache.kernel_eviction_ops;
+            result["probe_s"] = aio.host_ram_probe_s;
+            result["fill_s"] = aio.host_ram_fill_s;
+            result["kernel_evict_s"] = aio.host_kernel_evict_s;
+            result["disk_s"] = aio.host_disk_s;
+            return result;
+        })
+        .def("transfer", &BufferedDiskKV::write)
+        .def("finish_construction", &BufferedDiskKV::finish_construction)
+        .def("write_fused", &BufferedDiskKV::write_fused)
+        .def("read", &BufferedDiskKV::read)
+        .def("unpack", [](BufferedDiskKV& disk, uintptr_t k, uintptr_t v) {
+            disk.unpack(reinterpret_cast<char*>(k), reinterpret_cast<char*>(v));
+        })
+        .def_readonly("operations", &BufferedDiskKV::operations)
+        .def_readonly("submissions", &BufferedDiskKV::submissions)
+        .def_readonly("logical_reads", &BufferedDiskKV::logical_reads)
+        .def_readonly("read_ops", &BufferedDiskKV::read_ops)
+        .def_readonly("write_ops", &BufferedDiskKV::write_ops)
+        .def_readonly("read_bytes", &BufferedDiskKV::read_bytes)
+        .def_readonly("write_bytes", &BufferedDiskKV::write_bytes)
+        .def_readonly("packed_chunks", &BufferedDiskKV::packed_chunks)
+        .def_readonly("plan_groups", &BufferedDiskKV::plan_groups)
+        .def_readonly("full_pages_written", &BufferedDiskKV::full_pages_written)
+        .def_readonly("tail_pages_written", &BufferedDiskKV::tail_pages_written)
+        .def_readonly("submit_s", &BufferedDiskKV::submit_s)
+        .def_readonly("getevents_s", &BufferedDiskKV::getevents_s)
+        .def_readonly("construct_s", &BufferedDiskKV::construct_s);
+
     py::class_<MyThreadPool>(m, "MyThreadPool")
         .def(py::init<>());
     
