@@ -286,6 +286,10 @@ class WaveBufferCPU {
     std::shared_ptr<BufferedDiskKV> disk_;
     std::unique_ptr<HyperPagePQ> pq_;
     std::vector<PQPageCache> pq_cache_;
+    float token_score_gap_ = -1;
+    std::vector<uint8_t> token_masks_;
+    std::vector<std::vector<float>> token_scores_;
+    std::vector<std::array<int64_t, 2>> token_counts_;
     std::vector<int> pq_next_page_;
     std::vector<int64_t> pq_hits_, pq_misses_;
     int disk_layer_ = 0;
@@ -308,6 +312,36 @@ public:
         pq_misses_.resize(batch_groups);
         if (page_cache) enable_page_cache(stride);
     }
+    void enable_token_pq(int stride, int queries_per_head, float gap) {
+        TORCH_CHECK(disk_ && disk_->hyper() && dim == 128 && block_size == 8 &&
+                    std::isfinite(gap) && gap >= 0 && stride > 0 && queries_per_head > 0,
+                    "Invalid token PQ setup");
+        enable_page_cache(stride);
+        pq_ = std::make_unique<HyperPagePQ>(batch_groups, stride, queries_per_head, buffer_size, 100, 0);
+        token_score_gap_ = gap * std::sqrt(float(dim));
+        token_masks_.resize(size_t(batch_groups) * buffer_size);
+        token_counts_.resize(batch_groups);
+        token_scores_.resize(batch_groups);
+        for (auto& scores : token_scores_) scores.resize(size_t(buffer_size) * block_size);
+    }
+
+    std::array<int64_t, 2> token_selection_stats() const {
+        std::array<int64_t, 2> result{};
+        for (const auto& counts : token_counts_) {
+            result[0] += counts[0];
+            result[1] += counts[1];
+        }
+        return result;
+    }
+
+    void set_token_locations(int first_group, const torch::Tensor& positions) {
+        TORCH_CHECK(positions.device().is_cpu() && positions.is_contiguous() &&
+                    positions.scalar_type() == at::kInt && positions.dim() == 2,
+                    "Invalid token layout tensor");
+        disk_->set_token_locations(disk_layer_, first_group, positions.data_ptr<int>(),
+                                   positions.size(0), positions.size(1));
+    }
+
     void enable_page_cache(int stride) {
         TORCH_CHECK(disk_ && disk_->hyper() && stride > 0 && pq_cache_.empty(), "Invalid page cache setup");
         pq_hits_.resize(batch_groups);
@@ -395,7 +429,8 @@ public:
     bool prepare_disk_reads(int k_fd, int v_fd, uintptr_t stage_k, uintptr_t stage_v) {
         disk_->prepare_reads(disk_layer_, k_fd, v_fd, reinterpret_cast<char*>(stage_k),
                              reinterpret_cast<char*>(stage_v), miss_block_nums, miss_block_ids,
-                             miss_block_sizes, miss_block_sizes_cumsum, buffer_size);
+                             miss_block_sizes, miss_block_sizes_cumsum, buffer_size,
+                             token_masks_.empty() ? nullptr : token_masks_.data());
         return disk_->has_reads();
     }
 
@@ -880,6 +915,69 @@ public:
 
 
 
+    void batch_access_pq_tokens(int head) {
+        auto& cache = pq_cache_[head];
+        cache.begin_access();
+        const auto* desc = cluster_descriptors + int64_t(head) * final_n_centroids;
+        const auto* query_clusters = searched_clusters_ptr + head * nprobe;
+        const int base = head * buffer_size;
+        auto& scores = token_scores_[head];
+        int considered = 0, candidate_vectors = 0, eligible_clusters = 0;
+        float best = -std::numeric_limits<float>::infinity();
+        for (; eligible_clusters < nprobe; ++eligible_clusters) {
+            const auto& cluster = desc[query_clusters[eligible_clusters]];
+            const int blocks = cluster.BlockNum;
+            if (considered + blocks > buffer_size) break;
+            if (blocks == 0) continue;
+            considered += blocks;
+            const int count = (blocks - 1) * block_size + cluster.LastBlockSize;
+            auto* output = scores.data() + candidate_vectors;
+            pq_->score_tokens(head, cluster.CPUStartIndex, count, output);
+            best = std::max(best, *std::max_element(output, output + count));
+            candidate_vectors += count;
+        }
+        const float cutoff = best - token_score_gap_;
+        int hits = 0, misses = 0, hit_vectors = 0, miss_vectors = 0, index = 0;
+        for (int rank = 0; rank < eligible_clusters; ++rank) {
+            const auto& cluster = desc[query_clusters[rank]];
+            for (int block = 0; block < cluster.BlockNum; ++block) {
+                const int size = block + 1 == cluster.BlockNum ? cluster.LastBlockSize : block_size;
+                uint8_t mask = 0;
+                int selected = 0;
+                for (int lane = 0; lane < size; ++lane) {
+                    if (scores[index++] < cutoff) continue;
+                    mask |= uint8_t(1u << lane);
+                    ++selected;
+                }
+                if (!selected) continue;
+                const int logical_page = cluster.PQPageBegin + block;
+                const int slot = cache.slot(logical_page, mask);
+                if (slot >= 0) {
+                    cache.hit(slot);
+                    hit_block_ids[base + hits] = slot;
+                    hit_block_sizes[base + hits] = selected;
+                    hit_block_sizes_cumsum[base + hits] = hit_vectors;
+                    hit_vectors += selected;
+                    ++hits;
+                } else {
+                    cache.miss(logical_page, selected, miss_vectors, mask);
+                    miss_block_ids[base + misses] = cluster.CPUStartIndex + block * block_size;
+                    miss_block_sizes[base + misses] = selected;
+                    miss_block_sizes_cumsum[base + misses] = miss_vectors;
+                    token_masks_[base + misses] = mask;
+                    miss_vectors += selected;
+                    ++misses;
+                }
+            }
+        }
+        hit_block_nums[head] = hits;
+        miss_block_nums[head] = misses;
+        pq_hits_[head] += hits;
+        pq_misses_[head] += misses;
+        token_counts_[head][0] += candidate_vectors;
+        token_counts_[head][1] += hit_vectors + miss_vectors;
+    }
+
     void batch_access_pq_pages(int head) {
         auto& cache = pq_cache_[head];
         cache.begin_access();
@@ -939,7 +1037,8 @@ public:
 
         for (int i = _start; i < _end; ++i) {
             if (!pq_cache_.empty()) {
-                batch_access_pq_pages(i);
+                if (token_score_gap_ >= 0) batch_access_pq_tokens(i);
+                else batch_access_pq_pages(i);
                 continue;
             }
             // used for hit keys
@@ -1083,6 +1182,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("clusters"), py::arg("cluster_size"), py::arg("start_bdx"))
         .def("attach_buffered_disk", &WaveBufferCPU::attach_buffered_disk)
         .def("enable_pq", &WaveBufferCPU::enable_pq)
+        .def("enable_token_pq", &WaveBufferCPU::enable_token_pq)
+        .def("set_token_locations", &WaveBufferCPU::set_token_locations)
+        .def("token_selection_stats", &WaveBufferCPU::token_selection_stats)
         .def("enable_page_cache", &WaveBufferCPU::enable_page_cache)
         .def("set_pq_input", &WaveBufferCPU::set_pq_input)
         .def("clear_pq_input", &WaveBufferCPU::clear_pq_input)
@@ -1122,6 +1224,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("close", &BufferedDiskKV::close)
         .def("make_read_only", &BufferedDiskKV::make_read_only)
         .def("configure_host_read_cache", &BufferedDiskKV::configure_host_read_cache)
+        .def("set_direct_io", &BufferedDiskKV::set_direct_io)
+        .def("capture_tokens", &BufferedDiskKV::capture_tokens)
+        .def("finish_token_trace", &BufferedDiskKV::finish_token_trace)
+        .def("token_io_stats", &BufferedDiskKV::token_io_stats)
         .def("host_read_stats", [](const BufferedDiskKV& aio) {
             const auto& cache = aio.host_cache_stats();
             py::dict result;

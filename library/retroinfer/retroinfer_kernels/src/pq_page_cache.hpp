@@ -9,6 +9,7 @@
 class PQPageCache {
     struct Entry {
         int page = -1;
+        uint8_t mask = 0xff;
         int prev = -1;
         int next = -1;
     };
@@ -16,6 +17,7 @@ class PQPageCache {
         int page;
         int size;
         int staging_offset;
+        uint8_t mask;
     };
 
     std::vector<int> page_slots_;
@@ -49,7 +51,12 @@ public:
         misses_.reserve(max_consider);
     }
 
-    int slot(int page) const { return page_slots_[page]; }
+    int slot(int page) const { return page_slots_.at(page); }
+
+    int slot(int page, uint8_t mask) const {
+        const int id = slot(page);
+        return id >= 0 && slots_[id].mask == mask ? id : -1;
+    }
 
     void begin_access() {
         hits_.clear();
@@ -57,7 +64,9 @@ public:
     }
 
     void hit(int slot_id) { hits_.push_back(slot_id); }
-    void miss(int page, int size, int offset) { misses_.push_back({page, size, offset}); }
+    void miss(int page, int size, int offset, uint8_t mask = 0xff) {
+        misses_.push_back({page, size, offset, mask});
+    }
 
     int update(int* staging_offsets, int* sizes, int* destinations) {
         for (auto i = hits_.rbegin(); i != hits_.rend(); ++i) {
@@ -68,8 +77,10 @@ public:
         const int count = std::min(misses_.size(), slots_.size());
         for (int i = 0; i < count; ++i) {
             const auto& miss = misses_[i];
-            int slot_id;
-            if (allocated_ < int(slots_.size())) {
+            int slot_id = page_slots_[miss.page];
+            if (slot_id >= 0) {
+                unlink(slot_id);
+            } else if (allocated_ < int(slots_.size())) {
                 slot_id = allocated_++;
             } else {
                 slot_id = back_;
@@ -77,6 +88,7 @@ public:
                 unlink(slot_id);
             }
             slots_[slot_id].page = miss.page;
+            slots_[slot_id].mask = miss.mask;
             page_slots_[miss.page] = slot_id;
             push_front(slot_id);
             staging_offsets[i] = miss.staging_offset;

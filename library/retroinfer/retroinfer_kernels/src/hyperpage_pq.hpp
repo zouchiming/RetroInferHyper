@@ -121,6 +121,13 @@ public:
     }
 
     // nullptr means the cluster can use the normal full-read and admission path.
+    void score_tokens(int head, int start, int count, float* out) {
+        auto& s = scratch_.at(head);
+        if (!s.tables_ready) fill_tables(head, s);
+        const auto* codes = organized_.data() + int64_t(head) * stride_ + start;
+        for (int i = 0; i < count; ++i) out[i] = score(codes[i], s);
+    }
+
     const std::vector<Page>* select_pages(int head, int rank, int start, int pages,
                                           int tail, int block_size) {
         const int keep = std::max(1, (pages * keep_percent_ + 99) / 100);

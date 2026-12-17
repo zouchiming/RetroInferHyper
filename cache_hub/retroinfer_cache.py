@@ -352,6 +352,12 @@ class retroinfer_cache(KV_Cache):
         self._aligned_pages = None
         self._native_disk = None
         self._pq_keep = int(os.environ.get("RI_HP_PQ_KEEP", "100"))
+        score_gap = os.environ.get("RI_HP_TOKEN_SCORE_GAP")
+        self._pq_token_gap = None if score_gap is None else float(score_gap)
+        self._kv_direct_io = os.environ.get("RI_KV_DIRECT_IO") == "1"
+        self._token_disk_layout = None
+        if self._pq_token_gap is not None and (self._pq_keep != 100 or self.use_cuda_graph):
+            raise ValueError("Token PQ requires percentage selection disabled and eager Decode")
         self._pq_protect = int(os.environ.get("RI_HP_PQ_PROTECT", "4"))
         self._pq_cache = os.environ.get("RI_HP_PQ_CACHE", "page")
         self._pq_page_only = os.environ.get("RI_HP_PAGE_CACHE_ONLY") == "1"
@@ -361,7 +367,7 @@ class retroinfer_cache(KV_Cache):
             raise ValueError("RI_HP_PQ_CACHE must be page or cluster")
         if not 1 <= self._pq_keep <= 100 or self._pq_protect < 0:
             raise ValueError("HyperPage PQ keep must be 1..100 and protect must be nonnegative")
-        self._pq_books = [None] * self.layer_num if self._pq_keep < 100 else None
+        self._pq_books = [None] * self.layer_num if self._pq_keep < 100 or self._pq_token_gap is not None else None
         self._native_plan = None
         self._hyperpage_mode = None
         self.disk_dir = None
@@ -387,6 +393,19 @@ class retroinfer_cache(KV_Cache):
                         os.environ.get("RI_SSD_LOOKUP_MODE") == "baseline",
                         os.environ.get("RI_SSD_LOOKUP_PROFILE") == "1",
                     )
+                if self._kv_direct_io:
+                    if self._native_disk is None or not self._hyperpage:
+                        raise ValueError("Direct I/O requires native HyperPage")
+                    self._native_disk.set_direct_io(True)
+                token_plan = os.environ.get("RI_HP_TOKEN_PLAN")
+                if token_plan:
+                    if (self._native_disk is None or not self._hyperpage or self._pq_token_gap is None
+                            or self._restore_kv_dir or self.will_update_index):
+                        raise ValueError("Token layout needs native threshold HyperPage with a fixed index")
+                    self._token_disk_layout = np.load(token_plan, mmap_mode="c", allow_pickle=False)
+                    if (self._token_disk_layout.shape != (self.layer_num, self.batch_groups, self.disk_stride)
+                            or self._token_disk_layout.dtype != np.int32):
+                        raise ValueError("Invalid token layout dimensions")
                 if self._restore_kv_dir:
                     if self._native_disk is None:
                         raise ValueError("Read-only restore requires the native buffered backend")
@@ -507,7 +526,9 @@ class retroinfer_cache(KV_Cache):
         for ldx in range(self.layer_num):
             if self._native_disk is not None:
                 self.wave_buffer[ldx].attach_buffered_disk(self._native_disk, ldx)
-                if self._pq_books is not None:
+                if self._pq_token_gap is not None:
+                    self.wave_buffer[ldx].enable_token_pq(self.disk_stride, self.group_size, self._pq_token_gap)
+                elif self._pq_books is not None:
                     self.wave_buffer[ldx].enable_pq(self.disk_stride, self.group_size,
                                                     self._pq_keep, self._pq_protect,
                                                     self._pq_cache == "page")
@@ -735,6 +756,8 @@ class retroinfer_cache(KV_Cache):
         if self.dtype not in (torch.bfloat16, torch.float16):
             raise TypeError(f"disk KV expects fp16 or bf16, got {self.dtype}")
         flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+        if self._kv_direct_io:
+            flags |= os.O_DIRECT
         fd = os.open(path, flags, 0o644)
         try:
             os.ftruncate(fd, nbytes)
@@ -775,7 +798,11 @@ class retroinfer_cache(KV_Cache):
                     entry = self._native_plan[f"{layer}_{group}"]
                     if entry["signature"] != fingerprint(counts):
                         raise ValueError(f"Learned plan does not match cluster sizes for layer {layer}, group {group}")
-                    plans.append(entry["pages"])
+                    if self._token_disk_layout is None:
+                        plans.append(entry["pages"])
+            if self._token_disk_layout is not None:
+                positions = self._token_disk_layout[layer, first_group:first_group + sizes.size(0)]
+                self.wave_buffer[layer].set_token_locations(first_group, torch.from_numpy(positions))
             self.wave_buffer[layer].prepare_disk_write(first_group, sizes, self._hyperpage_mode, plans)
 
     def _write_fused_disk(self, layer, first_group, groups, profile_key):

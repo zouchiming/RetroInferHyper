@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -26,7 +28,17 @@ class BufferedDiskKV {
     static constexpr int vectors_per_page = 8;
     static constexpr int page_bytes = 4096;
 
+    struct FreeBuffer {
+        void operator()(char* ptr) const { std::free(ptr); }
+    };
+    static char* aligned_buffer(size_t bytes) {
+        void* buffer = nullptr;
+        if (posix_memalign(&buffer, page_bytes, bytes) != 0) throw std::bad_alloc();
+        return static_cast<char*>(buffer);
+    }
+
     struct Group {
+        bool token_pages = false;
         int filled = 0;
         int next_page = 0;
         int begin = 0;
@@ -52,9 +64,14 @@ class BufferedDiskKV {
     const int groups_, stride_, stage_stride_, vector_bytes_, slots_;
     const size_t group_bytes_;
     std::vector<Group> states_;
-    std::unique_ptr<char[]> write_buffer_;
+    std::unique_ptr<char[], FreeBuffer> write_buffer_;
     bool read_only_ = false;
-    std::unique_ptr<char[]> read_buffer_;
+    std::unique_ptr<char[], FreeBuffer> read_buffer_;
+    bool direct_io_ = false;
+    std::ofstream token_trace_;
+    std::vector<int32_t> trace_batch_;
+    int logical_batch_ = 0;
+    int64_t staged_vectors_ = 0, requested_pages_ = 0, submitted_pages_ = 0;
     std::vector<Op> reads_, values_;
     std::unique_ptr<HostKVReadCache> host_cache_;
     std::vector<Op> host_missing_, disk_batch_;
@@ -88,6 +105,8 @@ class BufferedDiskKV {
             const auto count = std::min<size_t>(entries, ops.size() - first);
             for (size_t i = 0; i < count; ++i) {
                 auto [opcode, fd, offset, address, bytes] = ops[first + i];
+                if (direct_io_ && ((offset | address | bytes) & (page_bytes - 1)))
+                    throw std::invalid_argument("Unaligned Direct I/O KV operation");
                 requests_[i] = {};
                 requests_[i].aio_data = i;
                 requests_[i].aio_lio_opcode = opcode;
@@ -126,6 +145,8 @@ class BufferedDiskKV {
                 const auto result = results_[i];
                 if (result <= 0 || size_t(result) > bytes)
                     throw std::system_error(result < 0 ? -result : EIO, std::generic_category(), "KV AIO");
+                if (direct_io_ && size_t(result) != bytes)
+                    throw std::runtime_error("Short Direct I/O KV operation");
                 if (size_t(result) == bytes) {
                     std::swap(ops[done++], op);
                 } else {
@@ -148,6 +169,36 @@ public:
     double page_lookup_enqueue_s = 0, page_lookup_wait_s = 0, page_lookup_scan_s = 0;
     double page_update_enqueue_s = 0;
     double host_ram_probe_s = 0, host_ram_fill_s = 0, host_kernel_evict_s = 0, host_disk_s = 0;
+
+    void set_direct_io(bool enabled) {
+        if (enabled && !hyper()) throw std::invalid_argument("Direct I/O requires HyperPage");
+        direct_io_ = enabled;
+    }
+    void capture_tokens(const std::string& path) {
+        token_trace_.open(path, std::ios::binary | std::ios::trunc);
+        if (!token_trace_) throw std::runtime_error("Cannot open token trace");
+    }
+    void finish_token_trace() {
+        if (token_trace_.is_open()) {
+            token_trace_.close();
+            if (token_trace_.fail()) throw std::runtime_error("Cannot finish token trace");
+        }
+    }
+    std::array<int64_t, 3> token_io_stats() const {
+        return {staged_vectors_, requested_pages_, submitted_pages_};
+    }
+    void set_token_locations(int layer, int first, const int* positions, int rows, int cols) {
+        if (!hyper() || cols != stride_ || first < 0 || rows > groups_ - first)
+            throw std::invalid_argument("Invalid token layout shape");
+        for (int i = 0; i < rows; ++i) {
+            auto& state = group(layer, first + i);
+            if (state.filled || state.token_pages || state.next_page)
+                throw std::logic_error("Token layout must be set before initial write");
+            state.token_pages = true;
+            const int* row = positions + size_t(i) * cols;
+            state.locations.assign(row, row + cols);
+        }
+    }
 
     void configure_host_read_cache(size_t capacity) {
         if (host_cache_) throw std::logic_error("Host KV read cache is already configured");
@@ -190,8 +241,8 @@ public:
             throw std::invalid_argument("Unsupported buffered KV layout");
         if (fused() && dim != 128) throw std::invalid_argument("Paired KV requires dimension 128");
         if (fused()) {
-            write_buffer_.reset(new char[groups_ * group_bytes_]);
-            read_buffer_.reset(new char[size_t(groups_) * stage_stride_ * page_bytes]);
+            write_buffer_.reset(aligned_buffer(groups_ * group_bytes_));
+            read_buffer_.reset(aligned_buffer(size_t(groups_) * stage_stride_ * page_bytes));
         }
         configure_lookup(false, false);
         call(SYS_io_setup, "io_setup", entries, &context_);
@@ -269,6 +320,28 @@ public:
                 packed_chunks += full + (tail != 0);
                 state.end += count;
             }
+            if (state.token_pages) {
+                if (state.begin != 0) throw std::logic_error("Token layout does not support index append");
+                std::vector<bool> seen(size_t(slots_) * vectors_per_page);
+                int last = -1;
+                for (int i = 0; i < state.end; ++i) {
+                    const int position = state.locations[i];
+                    if (position < 0 || size_t(position) >= seen.size() || seen[position])
+                        throw std::invalid_argument("Duplicate or out-of-range token location");
+                    seen[position] = true;
+                    last = std::max(last, position);
+                }
+                state.last_page = (last + vectors_per_page) / vectors_per_page;
+                auto* head = write_buffer_.get() + size_t(first_group + row) * group_bytes_;
+                for (int position = 0; position < state.last_page * vectors_per_page; ++position) {
+                    if (seen[position]) continue;
+                    auto* key = head + size_t(position / vectors_per_page) * page_bytes
+                        + (position % vectors_per_page) * vector_bytes_;
+                    std::memset(key, 0, vector_bytes_);
+                    std::memset(key + vectors_per_page * vector_bytes_, 0, vector_bytes_);
+                }
+                continue;
+            }
             state.last_page = state.first_page + state.full_pages;
             if (!hyper()) continue;
             if (state.locations.empty()) state.locations.resize(stride_, -1);
@@ -343,6 +416,16 @@ public:
         auto& state = group(layer, head);
         char* buffer = write_buffer_.get() + size_t(head) * group_bytes_;
         const int dim = vector_bytes_ / sizeof(uint16_t);
+        if (state.token_pages) {
+            for (int i = 0; i < count; ++i) {
+                const int location = state.locations.at(start + i);
+                auto* k = buffer + size_t(location / vectors_per_page) * page_bytes
+                    + (location % vectors_per_page) * vector_bytes_;
+                std::memcpy(k, keys + tokens[i] * dim, vector_bytes_);
+                std::memcpy(k + vectors_per_page * vector_bytes_, values + tokens[i] * dim, vector_bytes_);
+            }
+            return;
+        }
         for (int chunk = 0; chunk < count; chunk += vectors_per_page) {
             const int size = std::min(vectors_per_page, count - chunk);
             const int offset = start + chunk;
@@ -411,11 +494,13 @@ public:
     }
 
     void prepare_reads(int layer, int k_fd, int v_fd, char* stage_k, char* stage_v,
-                       const int* nums, int* ids, const int* sizes, const int* starts, int row_width) {
+                       const int* nums, int* ids, const int* sizes, const int* starts, int row_width, const uint8_t* masks = nullptr) {
         const auto begin = lookup_time();
         reads_.clear();
         values_.clear();
         misses_.clear();
+        trace_batch_.clear();
+        logical_batch_ = 0;
         for (int head = 0; head < groups_; ++head) {
             const auto count = nums[head];
             if (count < 0 || count > row_width) throw std::runtime_error("Invalid KV miss count");
@@ -425,7 +510,33 @@ public:
                 if (size <= 0) continue;
                 if (source < 0 || source > stride_ - size || destination < 0 || destination > stage_stride_ - size)
                     throw std::runtime_error("Invalid KV miss range");
+                ++logical_batch_;
+                staged_vectors_ += size;
                 const size_t stage = (size_t(head) * stage_stride_ + destination) * vector_bytes_;
+                if (masks) {
+                    if (!hyper()) throw std::logic_error("Masked KV requires HyperPage");
+                    const auto& state = group(layer, head);
+                    int copied = 0;
+                    for (int lane = 0; lane < vectors_per_page; ++lane) {
+                        if (!(masks[i] & (1u << lane))) continue;
+                        if (source + lane >= state.filled)
+                            throw std::out_of_range("Token mask exceeds stored KV");
+                        const int location = state.token_pages ? state.locations.at(source + lane)
+                                                               : state.locations.at(source) + lane;
+                        if (location < 0) throw std::runtime_error("Missing token location");
+                        const int64_t page = int64_t(head) * slots_ + location / vectors_per_page;
+                        misses_.push_back({copied ? nullptr : ids + i, destination, 1,
+                                           location % vectors_per_page,
+                                           stage + size_t(copied) * vector_bytes_, 0, page});
+                        if (token_trace_.is_open()) {
+                            trace_batch_.push_back(head);
+                            trace_batch_.push_back(source + lane);
+                        }
+                        ++copied;
+                    }
+                    if (copied != size) throw std::logic_error("Token mask size mismatch");
+                    continue;
+                }
                 if (!fused()) {
                     const auto offset = (int64_t(head) * stride_ + source) * vector_bytes_;
                     reads_.emplace_back(IOCB_CMD_PREAD, k_fd, offset, uintptr_t(stage_k + stage), size * vector_bytes_);
@@ -451,6 +562,12 @@ public:
                     misses_.push_back({ids + i, destination, size, 0, stage, scratch});
                 }
             }
+        }
+        if (token_trace_.is_open()) {
+            const int32_t header[] = {layer, int32_t(trace_batch_.size() / 2)};
+            token_trace_.write(reinterpret_cast<const char*>(header), sizeof(header));
+            token_trace_.write(reinterpret_cast<const char*>(trace_batch_.data()), trace_batch_.size() * sizeof(int32_t));
+            if (!token_trace_) throw std::runtime_error("Cannot write token trace");
         }
         if (!fused()) reads_.insert(reads_.end(), values_.begin(), values_.end());
         lookup_elapsed(read_map_s, begin);
@@ -508,7 +625,8 @@ public:
     bool has_reads() const { return !reads_.empty(); }
 
     void read() {
-        logical_reads += misses_.size();
+        logical_reads += logical_batch_;
+        if (hyper()) requested_pages_ += reads_.size();
         if (!host_cache_) {
             for (const auto& op : reads_) read_bytes += std::get<4>(op);
             read_ops += reads_.size();
@@ -528,6 +646,7 @@ public:
 
         begin = Clock::now();
         read_ops += host_missing_.size();
+        if (hyper()) submitted_pages_ += host_missing_.size();
         for (const auto& op : host_missing_) read_bytes += std::get<4>(op);
         disk_batch_ = host_missing_;
         start_io(disk_batch_);
@@ -539,6 +658,8 @@ public:
             host_cache_->remember(fd, offset, bytes, reinterpret_cast<const char*>(address));
         }
         host_ram_fill_s += seconds(Clock::now() - begin);
+
+        if (direct_io_) return;
 
         // Separate the explicit RAM LRU from Linux file-page reuse. The read
         // list is grouped by file (split), or uses one file (paired/HyperPage).
@@ -564,7 +685,7 @@ public:
                 std::memcpy(stage_k + miss.staging_offset, k, bytes);
                 std::memcpy(stage_v + miss.staging_offset, v, bytes);
             }
-            *miss.id = miss.destination;
+            if (miss.id) *miss.id = miss.destination;
         }
     }
 };
