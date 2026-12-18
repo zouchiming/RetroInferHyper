@@ -143,6 +143,8 @@ class LLM:
         
 
     def decode_forward(self, inputs_ids):
+        if getattr(self.kv_cache, "_prefill_write_pending", False):
+            self.kv_cache.finish_prefill_writes()
         hidden_states = self.word_embedding(inputs_ids)
 
         if self.num_gpus > 1:

@@ -4,14 +4,19 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
+#include <exception>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -60,11 +65,33 @@ class BufferedDiskKV {
         int64_t physical_page = -1;
     };
 
+    struct PrefillWrite {
+        int slot;
+        std::vector<Op> ops;
+    };
+
+    struct IoCounters {
+        int64_t operations = 0, submissions = 0;
+        double submit_s = 0, getevents_s = 0;
+    };
+
     const std::string layout_;
     const int groups_, stride_, stage_stride_, vector_bytes_, slots_;
     const size_t group_bytes_;
     std::vector<Group> states_;
     std::unique_ptr<char[], FreeBuffer> write_buffer_;
+    std::unique_ptr<char[], FreeBuffer> second_write_buffer_;
+    std::mutex write_mutex_;
+    std::condition_variable write_ready_;
+    std::deque<PrefillWrite> pending_writes_;
+    std::array<bool, 2> busy_write_slots_{};
+    std::thread write_worker_;
+    std::exception_ptr write_error_;
+    bool write_queue_closed_ = false;
+    int packing_slot_ = 0;
+    IoCounters worker_io_;
+    double write_buffer_wait_s_ = 0;
+    int64_t queued_write_batches_ = 0;
     bool read_only_ = false;
     std::unique_ptr<char[], FreeBuffer> read_buffer_;
     bool direct_io_ = false;
@@ -99,8 +126,19 @@ class BufferedDiskKV {
 
     Group& group(int layer, int index) { return states_.at(size_t(layer) * groups_ + index); }
 
-    void start_io(std::vector<Op>& ops) {
+    void destroy_context() {
+        if (context_) {
+            call(SYS_io_destroy, "io_destroy", context_);
+            context_ = 0;
+        }
+    }
+
+    void start_io(std::vector<Op>& ops, IoCounters* counters = nullptr) {
         if (!context_) throw std::runtime_error("AIO context is closed");
+        auto& submit_time = counters ? counters->submit_s : submit_s;
+        auto& completion_time = counters ? counters->getevents_s : getevents_s;
+        auto& operation_count = counters ? counters->operations : operations;
+        auto& submission_count = counters ? counters->submissions : submissions;
         for (size_t first = 0; first < ops.size();) {
             const auto count = std::min<size_t>(entries, ops.size() - first);
             for (size_t i = 0; i < count; ++i) {
@@ -118,16 +156,16 @@ class BufferedDiskKV {
             }
             auto start = Clock::now();
             const auto submitted = call(SYS_io_submit, "io_submit", context_, count, pointers_.data());
-            submit_s += seconds(Clock::now() - start);
+            submit_time += seconds(Clock::now() - start);
             if (submitted == 0) throw std::runtime_error("io_submit made no progress");
-            operations += submitted;
-            ++submissions;
+            operation_count += submitted;
+            ++submission_count;
             try {
                 for (long completed = 0; completed < submitted;) {
                     start = Clock::now();
                     const auto received = call(SYS_io_getevents, "io_getevents", context_, 1L,
                                                submitted - completed, events_.data(), nullptr);
-                    getevents_s += seconds(Clock::now() - start);
+                    completion_time += seconds(Clock::now() - start);
                     for (long i = 0; i < received; ++i) {
                         const auto& event = events_[i];
                         results_[event.data] = event.res ? event.res : event.res2;
@@ -135,7 +173,7 @@ class BufferedDiskKV {
                     completed += received;
                 }
             } catch (...) {
-                close();
+                destroy_context();
                 throw;
             }
             size_t done = first;
@@ -159,6 +197,60 @@ class BufferedDiskKV {
         }
     }
 
+    char* packing_buffer() const {
+        return packing_slot_ == 0 ? write_buffer_.get() : second_write_buffer_.get();
+    }
+
+    void wait_for_write_slot() {
+        std::unique_lock<std::mutex> lock(write_mutex_);
+        if (busy_write_slots_[packing_slot_] && !write_error_) {
+            const auto start = Clock::now();
+            write_ready_.wait(lock, [this] { return write_error_ || !busy_write_slots_[packing_slot_]; });
+            write_buffer_wait_s_ += seconds(Clock::now() - start);
+        }
+        if (write_error_) std::rethrow_exception(write_error_);
+    }
+
+    void enqueue_prefill_write(std::vector<Op> ops) {
+        if (ops.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(write_mutex_);
+            if (write_error_) std::rethrow_exception(write_error_);
+            if (busy_write_slots_[packing_slot_]) throw std::logic_error("KV write buffer is still busy");
+            pending_writes_.push_back({packing_slot_, std::move(ops)});
+            busy_write_slots_[packing_slot_] = true;
+            packing_slot_ = 1 - packing_slot_;
+            ++queued_write_batches_;
+        }
+        write_ready_.notify_all();
+    }
+
+    void prefill_writer() {
+        try {
+            while (true) {
+                std::unique_lock<std::mutex> lock(write_mutex_);
+                write_ready_.wait(lock, [this] { return write_queue_closed_ || !pending_writes_.empty(); });
+                if (pending_writes_.empty()) return;
+                auto current = std::move(pending_writes_.front());
+                pending_writes_.pop_front();
+                lock.unlock();
+                // Both AIO submission and completion may block on storage.
+                start_io(current.ops, &worker_io_);
+                lock.lock();
+                busy_write_slots_[current.slot] = false;
+                lock.unlock();
+                write_ready_.notify_all();
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(write_mutex_);
+                write_error_ = std::current_exception();
+                pending_writes_.clear();
+            }
+            write_ready_.notify_all();
+        }
+    }
+
 public:
     int64_t operations = 0, submissions = 0, logical_reads = 0, read_ops = 0, write_ops = 0;
     int64_t read_bytes = 0, write_bytes = 0, packed_chunks = 0, plan_groups = 0;
@@ -171,8 +263,41 @@ public:
     double host_ram_probe_s = 0, host_ram_fill_s = 0, host_kernel_evict_s = 0, host_disk_s = 0;
 
     void set_direct_io(bool enabled) {
+        if (write_worker_.joinable()) throw std::logic_error("Prefill writer is active");
         if (enabled && !hyper()) throw std::invalid_argument("Direct I/O requires HyperPage");
         direct_io_ = enabled;
+    }
+
+    void enable_async_prefill_writes() {
+        if (!direct_io_ || read_only_ || write_queue_closed_ || write_worker_.joinable())
+            throw std::logic_error("Async Prefill writes require writable Direct I/O");
+        second_write_buffer_.reset(aligned_buffer(groups_ * group_bytes_));
+        write_worker_ = std::thread([this] { prefill_writer(); });
+    }
+
+    void finish_prefill_writes() {
+        if (!write_worker_.joinable()) {
+            if (write_error_) std::rethrow_exception(write_error_);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(write_mutex_);
+            write_queue_closed_ = true;
+        }
+        write_ready_.notify_all();
+        write_worker_.join();
+        operations += worker_io_.operations;
+        submissions += worker_io_.submissions;
+        submit_s += worker_io_.submit_s;
+        getevents_s += worker_io_.getevents_s;
+        packing_slot_ = 0;
+        second_write_buffer_.reset();
+        if (write_error_) std::rethrow_exception(write_error_);
+    }
+
+    std::tuple<int64_t, double, double, double> async_prefill_write_stats() const {
+        if (write_worker_.joinable()) throw std::logic_error("Drain Prefill writes before reading stats");
+        return {queued_write_batches_, write_buffer_wait_s_, worker_io_.submit_s, worker_io_.getevents_s};
     }
     void capture_tokens(const std::string& path) {
         token_trace_.open(path, std::ios::binary | std::ios::trunc);
@@ -250,10 +375,13 @@ public:
 
     ~BufferedDiskKV() { try { close(); } catch (...) {} }
     void close() {
-        if (context_) {
-            call(SYS_io_destroy, "io_destroy", context_);
-            context_ = 0;
+        try {
+            finish_prefill_writes();
+        } catch (...) {
+            destroy_context();
+            throw;
         }
+        destroy_context();
     }
     bool hyper() const { return layout_ == "hyperpage"; }
     bool fused() const { return layout_ != "split"; }
@@ -270,6 +398,7 @@ public:
     int stride() const { return stride_; }
 
     void make_read_only() {
+        if (write_worker_.joinable()) throw std::logic_error("Prefill writer is active");
         write_buffer_.reset();
         read_only_ = true;
     }
@@ -297,6 +426,7 @@ public:
     void prepare_write(int layer, int first_group, const int* counts, int rows, int columns,
                        const std::string& mode, const std::vector<std::vector<std::vector<int>>>& plans) {
         if (read_only_) throw std::runtime_error("Cannot pack into a read-only checkpoint");
+        if (write_worker_.joinable()) wait_for_write_slot();
         if (first_group < 0 || first_group + rows > groups_ || (!plans.empty() && int(plans.size()) != rows))
             throw std::invalid_argument("Invalid KV construction group range");
         for (int row = 0; row < rows; ++row) {
@@ -332,7 +462,7 @@ public:
                     last = std::max(last, position);
                 }
                 state.last_page = (last + vectors_per_page) / vectors_per_page;
-                auto* head = write_buffer_.get() + size_t(first_group + row) * group_bytes_;
+                auto* head = packing_buffer() + size_t(first_group + row) * group_bytes_;
                 for (int position = 0; position < state.last_page * vectors_per_page; ++position) {
                     if (seen[position]) continue;
                     auto* key = head + size_t(position / vectors_per_page) * page_bytes
@@ -398,7 +528,7 @@ public:
     }
 
     void clear_tail_padding(int head, int slot, int lanes) {
-        auto* page = write_buffer_.get() + size_t(head) * group_bytes_ + size_t(slot) * page_bytes;
+        auto* page = packing_buffer() + size_t(head) * group_bytes_ + size_t(slot) * page_bytes;
         const auto padding = (vectors_per_page - lanes) * vector_bytes_;
         std::memset(page + lanes * vector_bytes_, 0, padding);
         std::memset(page + (vectors_per_page + lanes) * vector_bytes_, 0, padding);
@@ -414,7 +544,7 @@ public:
     void copy_cluster(int layer, int head, int start, int count, const int* tokens,
                       const uint16_t* keys, const uint16_t* values, int& next_full_page) {
         auto& state = group(layer, head);
-        char* buffer = write_buffer_.get() + size_t(head) * group_bytes_;
+        char* buffer = packing_buffer() + size_t(head) * group_bytes_;
         const int dim = vector_bytes_ / sizeof(uint16_t);
         if (state.token_pages) {
             for (int i = 0; i < count; ++i) {
@@ -470,10 +600,16 @@ public:
                                          : size_t(state.end - state.begin) * 2 * vector_bytes_;
             if (bytes) {
                 const auto position = head * group_bytes_ + offset;
-                ops.emplace_back(IOCB_CMD_PWRITE, fd, position, uintptr_t(write_buffer_.get() + position), bytes);
+                ops.emplace_back(IOCB_CMD_PWRITE, fd, position, uintptr_t(packing_buffer() + position), bytes);
             }
         }
-        write(std::move(ops));
+        if (write_worker_.joinable()) {
+            for (const auto& op : ops) write_bytes += std::get<4>(op);
+            write_ops += ops.size();
+            enqueue_prefill_write(std::move(ops));
+        } else {
+            write(std::move(ops));
+        }
         for (int head = first; head < first + rows; ++head) {
             auto& state = group(layer, head);
             state.filled = state.end;
@@ -486,6 +622,7 @@ public:
     }
 
     void write(std::vector<Op> ops) {
+        if (write_worker_.joinable()) throw std::logic_error("Prefill writer is active");
         if (read_only_) throw std::runtime_error("Cannot write a read-only checkpoint");
         ops.erase(std::remove_if(ops.begin(), ops.end(), [](const Op& op) { return std::get<4>(op) == 0; }), ops.end());
         for (const auto& op : ops) write_bytes += std::get<4>(op);
@@ -625,6 +762,7 @@ public:
     bool has_reads() const { return !reads_.empty(); }
 
     void read() {
+        if (write_worker_.joinable()) throw std::logic_error("Drain Prefill writes before Decode");
         logical_reads += logical_batch_;
         if (hyper()) requested_pages_ += reads_.size();
         if (!host_cache_) {

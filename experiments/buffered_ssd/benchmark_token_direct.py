@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from time import perf_counter, sleep
 
 import numpy as np
@@ -21,6 +22,17 @@ from model_hub import load_model, load_tokenizer
 
 
 MODES = ("buffered_pq50", "direct_pq50", "direct_threshold", "direct_coaccess")
+BUFFERED_LAYOUTS = {"buffered_split": "split", "buffered_paired": "paired_compact"}
+COACCESS_MODES = ("direct_coaccess", "direct_coaccess_overlap",
+                  "direct_coaccess_top50_overlap", "direct_coaccess_top10_overlap")
+TOKEN_KEEP_PERCENT = {
+    "direct_top50_overlap": 50,
+    "direct_coaccess_top50_overlap": 50,
+    "direct_top10_overlap": 10,
+    "direct_coaccess_top10_overlap": 10,
+}
+OVERLAP_MODES = ("direct_coaccess_overlap", *TOKEN_KEEP_PERCENT)
+LAYOUT_TRAINING_STEPS = 32
 
 
 def seal_and_evict(fds):
@@ -119,10 +131,10 @@ def fit_token_pages(path, traces, layers, heads, stride, gap, base=None):
                 assert len(data) == count and (data >= 0).all()
                 assert (data[:, 0] < heads).all() and (data[:, 1] < stride).all()
                 step = calls[layer]
-                assert step < 32, (layer, step)
-                masks[layer, data[:, 0], data[:, 1]] |= np.uint64(1 << (32 * rep + step))
+                assert step < LAYOUT_TRAINING_STEPS, (layer, step)
+                masks[layer, data[:, 0], data[:, 1]] |= np.uint64(1 << (LAYOUT_TRAINING_STEPS * rep + step))
                 calls[layer] += 1
-        assert calls == [32] * layers, calls
+        assert calls == [LAYOUT_TRAINING_STEPS] * layers, calls
     order_map = np.lib.format.open_memmap(path, mode="w+", dtype=np.int32, shape=masks.shape)
     indexes = np.arange(stride, dtype=np.int32)
     baseline = np.load(base, mmap_mode="r", allow_pickle=False) if base else None
@@ -162,24 +174,38 @@ def instrument(cache, name, result):
 def trial(args, model, tokenizer, context, case, mode, rep, train=False, warm=False):
     start = perf_counter()
     inputs, expected = case
-    threshold = mode in ("direct_threshold", "direct_coaccess")
-    direct = mode != "buffered_pq50"
+    keep_percent = TOKEN_KEEP_PERCENT.get(mode)
+    threshold = keep_percent is None and (mode == "direct_threshold" or mode in COACCESS_MODES)
+    disk_layout = BUFFERED_LAYOUTS.get(mode, "hyperpage")
+    use_hyperpage = disk_layout == "hyperpage"
+    direct = use_hyperpage and mode != "buffered_pq50"
+    async_prefill = mode in OVERLAP_MODES
     token_plan = args.out / f"token_plan_{context}.npy"
+    cluster_plan = args.repo / "experiments/plans" / f"plan_{context}.json"
     os.environ.update(
-        RETROINFER_KV_DISK_LAYOUT="hyperpage",
+        RETROINFER_KV_DISK_LAYOUT=disk_layout,
         RI_KV_DIRECT_IO=str(int(direct)),
-        RI_HP_PQ_KEEP="100" if threshold else "50",
-        RI_HP_PLAN=str(args.repo / "experiments/plans" / f"plan_{context}.json"),
+        RI_KV_ASYNC_PREFILL=str(int(async_prefill)),
+        RI_HP_PQ_KEEP="50" if mode in ("buffered_pq50", "direct_pq50") else "100",
+        RI_HP_MODE="learned" if cluster_plan.is_file() else "sequential",
+        RI_HP_PLAN=str(cluster_plan),
     )
-    for var in ("RI_HP_TOKEN_SCORE_GAP", "RI_HP_TOKEN_PLAN"):
+    for var in ("RI_HP_TOKEN_SCORE_GAP", "RI_HP_TOKEN_KEEP_PERCENT", "RI_HP_TOKEN_PLAN"):
         os.environ.pop(var, None)
     if threshold:
         os.environ["RI_HP_TOKEN_SCORE_GAP"] = str(args.gap)
-    if mode == "direct_coaccess":
+    if keep_percent is not None:
+        os.environ["RI_HP_TOKEN_KEEP_PERCENT"] = str(keep_percent)
+    if mode in COACCESS_MODES:
         os.environ["RI_HP_TOKEN_PLAN"] = str(token_plan)
 
     input_len = inputs.input_ids.shape[1]
-    tokens = 3 if warm else 33
+    decode_steps = args.decode_steps
+    if warm:
+        decode_steps = 2
+    elif train:
+        decode_steps = LAYOUT_TRAINING_STEPS
+    tokens = decode_steps + 1
     model.attention_type, model.batch_size = "RetroInfer", 1
     model.input_length, model.max_new_length = input_len, tokens
     model.prefill_bsz, model.prefill_method = 1, "full"
@@ -196,6 +222,25 @@ def trial(args, model, tokenizer, context, case, mode, rep, train=False, warm=Fa
 
     cfg = generate_config(args.model, input_len, "RetroInfer", 0.018, 0.232, 0.05, False, False)
     cfg["RetroInfer"]["core"] = 16
+    cfg_cache = cfg["RetroInfer"]
+    stride = input_len - cfg_cache["static_pattern_start"] - cfg_cache["static_pattern_end"]
+    shape = (model.num_layers, model.num_key_value_heads, stride)
+    expected_kv = None
+    if not use_hyperpage:
+        expected_kv = shape[0] * shape[1] * stride * model.head_dim * 4
+    if args.packing == "dense" and (train or mode in COACCESS_MODES):
+        if train:
+            # Training starts from dense cluster order so even the trace pass uses bounded SSD space.
+            identity_path = args.out / f"training_locations_{context}.npy"
+            if not identity_path.is_file():
+                identity = np.lib.format.open_memmap(identity_path, mode="w+", dtype=np.int32, shape=shape)
+                identity[:] = np.arange(stride, dtype=np.int32)
+                identity.flush()
+                del identity
+            os.environ["RI_HP_TOKEN_PLAN"] = str(identity_path)
+        expected_kv = shape[0] * shape[1] * ((stride + 7) // 8) * 4096
+    if expected_kv is not None and shutil.disk_usage(args.out).free < expected_kv + 2**30:
+        raise RuntimeError(f"Need {expected_kv:,} bytes for KV plus 1 GiB of SSD headroom")
     valid = (inputs.attention_mask.shape[1] - inputs.attention_mask.sum(-1)).tolist()
     init_start = perf_counter()
     model.init_kv_cache(np.asarray(valid), cfg)
@@ -205,13 +250,15 @@ def trial(args, model, tokenizer, context, case, mode, rep, train=False, warm=Fa
     try:
         backend = cache._native_disk
         fds = [fd for group in cache._disk_fds for fd in group]
-        assert not cache.will_update_index and backend is not None and len(fds) == cache.layer_num
+        files_per_layer = 2 if disk_layout == "split" else 1
+        assert not cache.will_update_index and backend is not None and len(fds) == cache.layer_num * files_per_layer
         assert all(bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DIRECT) == direct for fd in fds)
         trace = args.out / f"token_trace_{context}_{rep}.bin"
         if train:
             backend.capture_tokens(str(trace))
         gpu_inputs = inputs.input_ids.to("cuda:0")
         torch.cuda.synchronize()
+        writes_before = proc_io()["write_bytes"]
         start_prefill = perf_counter()
         with instrument(cache, "prefill", stats):
             output_ids = sample(model.prefill_forward(gpu_inputs))
@@ -220,6 +267,16 @@ def trial(args, model, tokenizer, context, case, mode, rep, train=False, warm=Fa
                 model.move()
             torch.cuda.synchronize()
         prefill_s = perf_counter() - start_prefill
+        drain_s = 0.0
+        if async_prefill:
+            start_drain = perf_counter()
+            cache.finish_prefill_writes()
+            drain_s = perf_counter() - start_drain
+        write_batches, buffer_wait_s, write_submit_s, write_getevents_s = backend.async_prefill_write_stats()
+        if async_prefill:
+            assert write_batches == cache.layer_num, write_batches
+            stats["prefill_io_submit_s"] += write_submit_s
+            stats["prefill_io_getevents_s"] += write_getevents_s
         if train and rep == 0 and args.packing == "anchored":
             save_baseline_locations(cache, args.out / f"baseline_locations_{context}.npy")
         if direct:
@@ -231,11 +288,13 @@ def trial(args, model, tokenizer, context, case, mode, rep, train=False, warm=Fa
             assert initial_resident <= 2**20, initial_resident
         else:
             sync_s, evict_s, initial_resident = seal_and_evict(fds)
+        stats["prefill_ssd_write_bytes"] = proc_io()["write_bytes"] - writes_before
         raw_bytes = cache.layer_num * cache.batch_groups * cache.disk_stride * cache.head_dim * 4
+        allocated_kv_bytes = sum(os.fstat(fd).st_blocks * 512 for fd in fds)
         backend.configure_host_read_cache(raw_bytes // 20)
         start_decode = perf_counter()
         with instrument(cache, "decode", stats):
-            for _ in range(tokens - 1):
+            for _ in range(decode_steps):
                 output_ids = sample(model.decode_forward(output_ids))
                 outputs.append(output_ids)
             torch.cuda.synchronize()
@@ -253,31 +312,48 @@ def trial(args, model, tokenizer, context, case, mode, rep, train=False, warm=Fa
         candidates, selected = map(sum, zip(*(wave.token_selection_stats() for wave in cache.wave_buffer)))
         assert stats["decode_ssd_read_bytes"] > 0
         assert host["peak_bytes"] <= raw_bytes // 20
-        assert submitted == host["miss_ops"] and host["miss_bytes"] == submitted * 4096
-        assert prepared == submitted + host["hit_ops"]
-        assert not threshold or 0 < staged <= selected <= candidates
+        assert host["miss_ops"] == backend.read_ops and host["miss_bytes"] == backend.read_bytes
+        if use_hyperpage:
+            assert submitted == host["miss_ops"] and host["miss_bytes"] == submitted * 4096
+            assert prepared == submitted + host["hit_ops"]
+        assert not (threshold or keep_percent is not None) or 0 < staged <= selected <= candidates
+        if keep_percent is not None:
+            queries = decode_steps * cache.layer_num * cache.batch_groups
+            scaled_candidates = candidates * keep_percent
+            assert (scaled_candidates + 99) // 100 <= selected <= (scaled_candidates + 99 * queries) // 100, (
+                candidates, selected, keep_percent)
         assert bool(host["kernel_evict_calls"]) != direct
         end_resident = resident_bytes(fds)
         if direct:
             assert end_resident <= 2**20, end_resident
         ids = torch.cat(outputs, dim=-1).cpu().reshape(-1).tolist()
+        assert len(ids) == tokens
         output = tokenizer.decode(ids, skip_special_tokens=True)
         answer = re.search(r"(?<!\d)\d+(?!\d)", output)
         correct = bool(answer and answer[0] == expected)
         row = dict(mode=mode, repetition=rep, context=context, input_len=input_len, pid=os.getpid(),
-                   training=train, direct=direct, score_gap=args.gap if threshold else None, packing=args.packing,
+                   training=train, direct=direct, score_gap=args.gap if threshold else None,
+                   token_keep_percent=keep_percent, disk_layout=disk_layout, packing=args.packing,
+                   decode_steps=decode_steps, output_tokens=tokens,
                    prefill_s=prefill_s, decode_s=finish-start_decode, end_to_end_s=finish-start,
-                   flush_s=sync_s, evict_s=evict_s, cache_init_s=init_s, raw_kv_bytes=raw_bytes,
+                   drain_s=drain_s, flush_s=sync_s, evict_s=evict_s,
+                   prefill_ready_s=prefill_s+drain_s+sync_s,
+                   async_write_batches=write_batches, prefill_write_buffer_wait_s=buffer_wait_s,
+                   async_write_submit_s=write_submit_s, async_write_getevents_s=write_getevents_s,
+                   cache_init_s=init_s, raw_kv_bytes=raw_bytes, allocated_kv_bytes=allocated_kv_bytes,
+                   logical_kv_file_bytes=backend.file_bytes() * len(fds),
                    initial_resident_bytes=initial_resident, end_resident_bytes=end_resident,
                    candidate_tokens=candidates, selected_tokens=selected, h2d_kv_bytes=staged*512,
-                   prepared_pages=prepared, submitted_pages=submitted, host_cache=host,
+                   prepared_pages=prepared if use_hyperpage else None,
+                   submitted_pages=submitted if use_hyperpage else None, host_cache=host,
                    output_hash=hashlib.sha256(np.asarray(ids,dtype="<i8").tobytes()).hexdigest(),
                    correct=correct, output=output, expected=expected, metrics=metrics, **stats)
         name = "training.jsonl" if train else "trials.jsonl"
         with (args.out / name).open("a", encoding="utf-8") as file:
             print(json.dumps(row, ensure_ascii=False), file=file)
         print(f"MEASURED {context} {mode} {rep} train={train} prefill={prefill_s:.3f}s "
-              f"decode={row['decode_s']:.3f}s pages={submitted} "
+              f"drain={drain_s:.3f}s flush={sync_s:.3f}s "
+              f"decode={row['decode_s']:.3f}s steps={decode_steps} aio_ops={host['miss_ops']} "
               f"ssd={stats['decode_ssd_read_bytes']/2**20:.1f}MiB "
               f"h2d={row['h2d_kv_bytes']/2**20:.1f}MiB correct={correct}", flush=True)
         if train:
@@ -296,13 +372,26 @@ def main():
     parser.add_argument("--gap", type=float, default=4.0)
     parser.add_argument("--contexts", default="30000,60000")
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--decode-steps", type=int, default=99,
+                        help="Timed Decode steps; Prefill generates the first output token")
     parser.add_argument("--training-repeats", type=int, default=2)
+    parser.add_argument("--skip-warmup", action="store_true")
     parser.add_argument("--modes", default=",".join(MODES))
     parser.add_argument("--packing", choices=("anchored", "dense"), default="anchored")
     args = parser.parse_args()
+    modes = args.modes.split(",")
+    if not set(modes).issubset((*MODES, *BUFFERED_LAYOUTS, *COACCESS_MODES, *TOKEN_KEEP_PERCENT)):
+        parser.error("unknown benchmark mode")
+    if not 1 <= args.decode_steps <= 1024:
+        parser.error("--decode-steps must be 1..1024 for the fixed-index benchmark")
     args.out.mkdir(exist_ok=True, parents=True)
     kv_dir = args.out / "kv"
     kv_dir.mkdir(exist_ok=True)
+    previous = args.out / "trials.jsonl"
+    rows = list(map(json.loads, previous.read_text().splitlines())) if previous.exists() else []
+    if any(row.get("decode_steps", LAYOUT_TRAINING_STEPS) != args.decode_steps for row in rows):
+        parser.error("use a separate output directory for each Decode step count")
+    done = {(row["context"], row["mode"], row["repetition"]) for row in rows}
     for key in ("RI_HP_TRACE", "RI_HP_STORAGE", "RI_KV_RESTORE_DIR"):
         os.environ.pop(key, None)
     os.environ.update(
@@ -315,22 +404,24 @@ def main():
     for context in map(int, args.contexts.split(",")):
         fixture = json.loads((args.repo / "throughput_eval/test_data" / f"NIAH_{context}.json").read_text())[0]
         cases[context] = tokenizer([fixture["input"]], return_tensors="pt"), str(fixture["answer"])
-    model = load_model(args.model, max(x.input_ids.shape[1] for x, _ in cases.values()) + 33,
+    max_steps = max(args.decode_steps, LAYOUT_TRAINING_STEPS)
+    model = load_model(args.model, max(x.input_ids.shape[1] for x, _ in cases.values()) + max_steps + 1,
                        torch.bfloat16, "cuda:0", tokenizer)
     print(f"MODEL_READY PID={os.getpid()}", flush=True)
+    training_percent = next((TOKEN_KEEP_PERCENT[mode] for mode in modes if mode in TOKEN_KEEP_PERCENT), None)
+    training_mode = "direct_threshold" if training_percent is None else f"direct_top{training_percent}_overlap"
     for context, case in cases.items():
-        trial(args, model, tokenizer, context, case, "direct_pq50", 0, warm=True)
+        if not args.skip_warmup:
+            warmup_mode = modes[0] if modes[0] in BUFFERED_LAYOUTS else "direct_pq50"
+            trial(args, model, tokenizer, context, case, warmup_mode, 0, warm=True)
         plan = args.out / f"token_plan_{context}.npy"
-        if "direct_coaccess" in args.modes and not plan.exists():
+        if any(m in COACCESS_MODES for m in modes) and not plan.exists():
             traces = []
             for rep in range(args.training_repeats):
-                trace, shape = trial(args, model, tokenizer, context, case, "direct_threshold", rep, train=True)
+                trace, shape = trial(args, model, tokenizer, context, case, training_mode, rep, train=True)
                 traces.append(trace)
             base = args.out / f"baseline_locations_{context}.npy"
             fit_token_pages(plan, traces, *shape, args.gap, base if args.packing == "anchored" else None)
-    previous = args.out / "trials.jsonl"
-    done = {(r["context"], r["mode"], r["repetition"]) for r in map(json.loads, previous.read_text().splitlines())} if previous.exists() else set()
-    modes = args.modes.split(",")
     for rep in range(1, args.repeats + 1):
         for context, case in (cases.items() if rep % 2 else reversed(cases.items())):
             for mode in (modes if rep % 2 else reversed(modes)):

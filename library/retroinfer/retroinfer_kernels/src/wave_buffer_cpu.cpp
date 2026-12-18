@@ -287,8 +287,11 @@ class WaveBufferCPU {
     std::unique_ptr<HyperPagePQ> pq_;
     std::vector<PQPageCache> pq_cache_;
     float token_score_gap_ = -1;
+    int token_keep_percent_ = 0;
     std::vector<uint8_t> token_masks_;
     std::vector<std::vector<float>> token_scores_;
+    std::vector<std::vector<float>> token_rank_scores_;
+    std::vector<uint8_t> token_page_overflow_;
     std::vector<std::array<int64_t, 2>> token_counts_;
     std::vector<int> pq_next_page_;
     std::vector<int64_t> pq_hits_, pq_misses_;
@@ -312,17 +315,23 @@ public:
         pq_misses_.resize(batch_groups);
         if (page_cache) enable_page_cache(stride);
     }
-    void enable_token_pq(int stride, int queries_per_head, float gap) {
+    void enable_token_pq(int stride, int queries_per_head, float gap, int keep_percent) {
         TORCH_CHECK(disk_ && disk_->hyper() && dim == 128 && block_size == 8 &&
-                    std::isfinite(gap) && gap >= 0 && stride > 0 && queries_per_head > 0,
+                    std::isfinite(gap) && gap >= 0 && stride > 0 && queries_per_head > 0 &&
+                    keep_percent >= 0 && keep_percent <= 100 && (!keep_percent || gap == 0),
                     "Invalid token PQ setup");
         enable_page_cache(stride);
         pq_ = std::make_unique<HyperPagePQ>(batch_groups, stride, queries_per_head, buffer_size, 100, 0);
         token_score_gap_ = gap * std::sqrt(float(dim));
+        token_keep_percent_ = keep_percent;
         token_masks_.resize(size_t(batch_groups) * buffer_size);
         token_counts_.resize(batch_groups);
         token_scores_.resize(batch_groups);
         for (auto& scores : token_scores_) scores.resize(size_t(buffer_size) * block_size);
+        if (keep_percent) {
+            token_rank_scores_.resize(batch_groups);
+            token_page_overflow_.resize(batch_groups);
+        }
     }
 
     std::array<int64_t, 2> token_selection_stats() const {
@@ -922,21 +931,42 @@ public:
         const auto* query_clusters = searched_clusters_ptr + head * nprobe;
         const int base = head * buffer_size;
         auto& scores = token_scores_[head];
+        const bool rank_tokens = token_keep_percent_ > 0;
+        if (rank_tokens) token_page_overflow_[head] = 0;
         int considered = 0, candidate_vectors = 0, eligible_clusters = 0;
         float best = -std::numeric_limits<float>::infinity();
         for (; eligible_clusters < nprobe; ++eligible_clusters) {
             const auto& cluster = desc[query_clusters[eligible_clusters]];
             const int blocks = cluster.BlockNum;
-            if (considered + blocks > buffer_size) break;
+            if (!rank_tokens && considered + blocks > buffer_size) break;
             if (blocks == 0) continue;
             considered += blocks;
             const int count = (blocks - 1) * block_size + cluster.LastBlockSize;
+            if (size_t(candidate_vectors + count) > scores.size())
+                scores.resize(candidate_vectors + count);
             auto* output = scores.data() + candidate_vectors;
             pq_->score_tokens(head, cluster.CPUStartIndex, count, output);
-            best = std::max(best, *std::max_element(output, output + count));
+            if (rank_tokens) {
+                std::replace_if(output, output + count, [](float score) { return std::isnan(score); },
+                                -std::numeric_limits<float>::infinity());
+            } else {
+                best = std::max(best, *std::max_element(output, output + count));
+            }
             candidate_vectors += count;
         }
-        const float cutoff = best - token_score_gap_;
+        float cutoff = best - token_score_gap_;
+        int ties_remaining = candidate_vectors;
+        if (rank_tokens && candidate_vectors) {
+            const int keep = (int64_t(candidate_vectors) * token_keep_percent_ + 99) / 100;
+            auto& ranked = token_rank_scores_[head];
+            ranked.assign(scores.begin(), scores.begin() + candidate_vectors);
+            auto pivot = ranked.begin() + keep - 1;
+            std::nth_element(ranked.begin(), pivot, ranked.end(), std::greater<float>());
+            cutoff = *pivot;
+            // Preserve the existing cluster/token order for scores tied at the cutoff.
+            ties_remaining = keep - std::count_if(ranked.begin(), pivot,
+                                                  [cutoff](float score) { return score > cutoff; });
+        }
         int hits = 0, misses = 0, hit_vectors = 0, miss_vectors = 0, index = 0;
         for (int rank = 0; rank < eligible_clusters; ++rank) {
             const auto& cluster = desc[query_clusters[rank]];
@@ -945,11 +975,20 @@ public:
                 uint8_t mask = 0;
                 int selected = 0;
                 for (int lane = 0; lane < size; ++lane) {
-                    if (scores[index++] < cutoff) continue;
+                    const float score = scores[index++];
+                    if (score < cutoff) continue;
+                    if (rank_tokens && score == cutoff) {
+                        if (!ties_remaining) continue;
+                        --ties_remaining;
+                    }
                     mask |= uint8_t(1u << lane);
                     ++selected;
                 }
                 if (!selected) continue;
+                if (rank_tokens && hits + misses == buffer_size) {
+                    token_page_overflow_[head] = 1;
+                    return;
+                }
                 const int logical_page = cluster.PQPageBegin + block;
                 const int slot = cache.slot(logical_page, mask);
                 if (slot >= 0) {
@@ -1134,6 +1173,9 @@ public:
             begin = Clock::now();
         }
         pool_->Wait();
+        TORCH_CHECK(std::none_of(token_page_overflow_.begin(), token_page_overflow_.end(),
+                                [](uint8_t overflow) { return overflow != 0; }),
+                    "Selected token pages exceed the staging buffer; increase buffer_cluster_num");
         if (profile) {
             disk_->lookup_elapsed(disk_->page_lookup_wait_s, begin);
             auto first = Clock::time_point::max();
@@ -1182,7 +1224,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("clusters"), py::arg("cluster_size"), py::arg("start_bdx"))
         .def("attach_buffered_disk", &WaveBufferCPU::attach_buffered_disk)
         .def("enable_pq", &WaveBufferCPU::enable_pq)
-        .def("enable_token_pq", &WaveBufferCPU::enable_token_pq)
+        .def("enable_token_pq", &WaveBufferCPU::enable_token_pq,
+             py::arg("stride"), py::arg("queries_per_head"), py::arg("gap"),
+             py::arg("keep_percent") = 0)
         .def("set_token_locations", &WaveBufferCPU::set_token_locations)
         .def("token_selection_stats", &WaveBufferCPU::token_selection_stats)
         .def("enable_page_cache", &WaveBufferCPU::enable_page_cache)
@@ -1225,6 +1269,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("make_read_only", &BufferedDiskKV::make_read_only)
         .def("configure_host_read_cache", &BufferedDiskKV::configure_host_read_cache)
         .def("set_direct_io", &BufferedDiskKV::set_direct_io)
+        .def("enable_async_prefill_writes", &BufferedDiskKV::enable_async_prefill_writes)
+        .def("finish_prefill_writes", &BufferedDiskKV::finish_prefill_writes,
+             py::call_guard<py::gil_scoped_release>())
+        .def("async_prefill_write_stats", &BufferedDiskKV::async_prefill_write_stats)
         .def("capture_tokens", &BufferedDiskKV::capture_tokens)
         .def("finish_token_trace", &BufferedDiskKV::finish_token_trace)
         .def("token_io_stats", &BufferedDiskKV::token_io_stats)

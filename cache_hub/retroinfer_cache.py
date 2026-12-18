@@ -353,11 +353,17 @@ class retroinfer_cache(KV_Cache):
         self._native_disk = None
         self._pq_keep = int(os.environ.get("RI_HP_PQ_KEEP", "100"))
         score_gap = os.environ.get("RI_HP_TOKEN_SCORE_GAP")
+        token_keep = os.environ.get("RI_HP_TOKEN_KEEP_PERCENT")
         self._pq_token_gap = None if score_gap is None else float(score_gap)
+        self._pq_token_keep = 0 if token_keep is None else int(token_keep)
+        if token_keep is not None and (not 1 <= self._pq_token_keep <= 100 or score_gap is not None):
+            raise ValueError("Set a token keep percentage from 1 to 100 or a score gap")
+        self._token_pq = score_gap is not None or self._pq_token_keep > 0
         self._kv_direct_io = os.environ.get("RI_KV_DIRECT_IO") == "1"
+        self._prefill_write_pending = os.environ.get("RI_KV_ASYNC_PREFILL") == "1"
         self._token_disk_layout = None
-        if self._pq_token_gap is not None and (self._pq_keep != 100 or self.use_cuda_graph):
-            raise ValueError("Token PQ requires percentage selection disabled and eager Decode")
+        if self._token_pq and (self._pq_keep != 100 or self.use_cuda_graph or not self.disk_kv or not self._hyperpage):
+            raise ValueError("Token PQ requires eager disk-backed HyperPage without page percentage filtering")
         self._pq_protect = int(os.environ.get("RI_HP_PQ_PROTECT", "4"))
         self._pq_cache = os.environ.get("RI_HP_PQ_CACHE", "page")
         self._pq_page_only = os.environ.get("RI_HP_PAGE_CACHE_ONLY") == "1"
@@ -367,11 +373,14 @@ class retroinfer_cache(KV_Cache):
             raise ValueError("RI_HP_PQ_CACHE must be page or cluster")
         if not 1 <= self._pq_keep <= 100 or self._pq_protect < 0:
             raise ValueError("HyperPage PQ keep must be 1..100 and protect must be nonnegative")
-        self._pq_books = [None] * self.layer_num if self._pq_keep < 100 or self._pq_token_gap is not None else None
+        self._pq_books = [None] * self.layer_num if self._pq_keep < 100 or self._token_pq else None
         self._native_plan = None
         self._hyperpage_mode = None
         self.disk_dir = None
         self._aio = None
+        if self._prefill_write_pending and not (self._kv_direct_io and self.disk_kv and self._hyperpage
+                                                and not self._restore_kv_dir):
+            raise ValueError("Async Prefill requires a writable Direct I/O HyperPage cache")
         if self.disk_kv:
             self.stage_stride = self.buffer_size * self.page_size
             self.disk_dir = os.path.join(
@@ -397,11 +406,12 @@ class retroinfer_cache(KV_Cache):
                     if self._native_disk is None or not self._hyperpage:
                         raise ValueError("Direct I/O requires native HyperPage")
                     self._native_disk.set_direct_io(True)
+                if self._token_pq and self._native_disk is None:
+                    raise ValueError("Token PQ requires native HyperPage")
                 token_plan = os.environ.get("RI_HP_TOKEN_PLAN")
                 if token_plan:
-                    if (self._native_disk is None or not self._hyperpage or self._pq_token_gap is None
-                            or self._restore_kv_dir or self.will_update_index):
-                        raise ValueError("Token layout needs native threshold HyperPage with a fixed index")
+                    if not self._token_pq or self._restore_kv_dir or self.will_update_index:
+                        raise ValueError("Token layout needs native token PQ HyperPage with a fixed index")
                     self._token_disk_layout = np.load(token_plan, mmap_mode="c", allow_pickle=False)
                     if (self._token_disk_layout.shape != (self.layer_num, self.batch_groups, self.disk_stride)
                             or self._token_disk_layout.dtype != np.int32):
@@ -469,6 +479,8 @@ class retroinfer_cache(KV_Cache):
                     for kind in kinds:
                         path = os.path.join(self.disk_dir, f"{kind}_{ldx}.bin")
                         files.append(self._create_disk_file(path, nbytes))
+                if self._prefill_write_pending:
+                    self._native_disk.enable_async_prefill_writes()
             except Exception:
                 self.close_disk_kv()
                 raise
@@ -526,8 +538,9 @@ class retroinfer_cache(KV_Cache):
         for ldx in range(self.layer_num):
             if self._native_disk is not None:
                 self.wave_buffer[ldx].attach_buffered_disk(self._native_disk, ldx)
-                if self._pq_token_gap is not None:
-                    self.wave_buffer[ldx].enable_token_pq(self.disk_stride, self.group_size, self._pq_token_gap)
+                if self._token_pq:
+                    self.wave_buffer[ldx].enable_token_pq(self.disk_stride, self.group_size,
+                                                         self._pq_token_gap or 0.0, self._pq_token_keep)
                 elif self._pq_books is not None:
                     self.wave_buffer[ldx].enable_pq(self.disk_stride, self.group_size,
                                                     self._pq_keep, self._pq_protect,
@@ -805,6 +818,13 @@ class retroinfer_cache(KV_Cache):
                 self.wave_buffer[layer].set_token_locations(first_group, torch.from_numpy(positions))
             self.wave_buffer[layer].prepare_disk_write(first_group, sizes, self._hyperpage_mode, plans)
 
+    def finish_prefill_writes(self):
+        if self._prefill_write_pending:
+            if self._disk_pending is not None:
+                raise RuntimeError("Prepare the last Prefill layer before draining its writes")
+            self._native_disk.finish_prefill_writes()
+            self._prefill_write_pending = False
+
     def _write_fused_disk(self, layer, first_group, groups, profile_key):
         native = self._native_disk
         start = self._sync_now()
@@ -952,7 +972,11 @@ class retroinfer_cache(KV_Cache):
         aio = getattr(self, "_aio", None)
         try:
             if aio is not None:
-                aio.close()
+                try:
+                    if self._prefill_write_pending and self._disk_pending is not None:
+                        self.wave_buffer[self._disk_pending[0]].construction_sync()
+                finally:
+                    aio.close()
         finally:
             self._aio = None
             self._close_disk_files()
